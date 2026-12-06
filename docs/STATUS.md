@@ -20,7 +20,8 @@ The harness from `docs/PLAN_HARNESS.md` is being built on `chana_Blinder/day_5`.
 
 - `uv run -m backend.reseed` rebuilds the database from `data/`. It refuses while a run is still running. A database from the pilot is refused at startup until it is reseeded.
 - Phase 2 is done: the policy wording and the claims manual are served by section (`GET /api/documents/{document}/sections`). The agent reads a claim, searches and reads sections only through recorded operations on the claim it holds, and a decision needs the claim and the cited wording section read by the same thread. The instructions page shows the instructions for running the queue and for working a claim.
-- Until Phase 3, the agent still reads every wording section before deciding. Until Phase 4, the CLI opens a run for each command and works claims in queue order as before.
+- Phase 3 is done: the claim agent `run(claim_id, thread_id, run_id)` starts from the claim ID alone and uses five tools: `get_claim`, `list_sections`, `search_documents`, `read_section` and `record_decision`. It runs on `deepseek/deepseek-v4.1-flash` with low reasoning effort by default, with a 90-second timeout, 2 retries, a 5-minute budget for each attempt and a limit of 20 model calls. A failed attempt releases the claim with its reason.
+- Until Phase 4, the CLI opens a run for each command and works claims in queue order as before.
 
 ## Run the UnderCover Agent
 

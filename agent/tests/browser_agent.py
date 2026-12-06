@@ -76,15 +76,22 @@ class BrowserModel(GenericFakeChatModel):
         return self
 
 
+def call(name: str, **args) -> AIMessage:
+    """Ask for one tool call."""
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": name}])
+
+
 def replies(claim_id: str, gate: Path | None) -> Iterator[AIMessage]:
-    """Wait for the browser assertion when a gate is supplied."""
+    """Read the claim and the cited section, then wait for the browser if gated."""
+    outcome, payout, section, reason = CASES[claim_id]
+    yield call("get_claim")
+    yield call("read_section", document="policy_wording", number=section)
     if gate is not None:
         deadline = monotonic() + 30
         while not gate.exists():
             if monotonic() >= deadline:
                 raise TimeoutError("The browser did not release the agent fixture")
             sleep(0.05)
-    outcome, payout, section, reason = CASES[claim_id]
     yield AIMessage(
         content="",
         tool_calls=[

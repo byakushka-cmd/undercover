@@ -1,6 +1,11 @@
+from itertools import count
+
 import httpx
+import httpx2
+import openai
 import pytest
 from fastapi.testclient import TestClient
+from langchain.agents.middleware import ModelCallLimitMiddleware, ModelRetryMiddleware
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from pydantic import Field
@@ -16,7 +21,7 @@ class StubModel(GenericFakeChatModel):
     observed: list[list[BaseMessage]] = Field(default_factory=list)
 
     def bind_tools(self, tools, **kwargs):
-        assert [tool.name for tool in tools] == ["record_decision"]
+        assert [tool.name for tool in tools] == TOOLS
         return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -25,9 +30,27 @@ class StubModel(GenericFakeChatModel):
 
 
 RUN = "run-1"
+TOOLS = [
+    "get_claim",
+    "list_sections",
+    "search_documents",
+    "read_section",
+    "record_decision",
+]
 
 
-def stub(payout=42000, outcome="approve", section=3):
+def call(name, **args):
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": name}])
+
+
+def reads(section=3):
+    return [
+        call("get_claim"),
+        call("read_section", document="policy_wording", number=section),
+    ]
+
+
+def stub(payout=42000, outcome="approve", section=3, read_section=None):
     decision = {
         "outcome": outcome,
         "payout_cents": payout,
@@ -37,10 +60,13 @@ def stub(payout=42000, outcome="approve", section=3):
         ],
         "policy_section": section,
     }
-    call = {"name": "record_decision", "args": decision, "id": "decision"}
     return StubModel(
         messages=iter(
-            [AIMessage(content="", tool_calls=[call]), AIMessage(content="Done.")]
+            [
+                *reads(read_section or section),
+                call("record_decision", **decision),
+                AIMessage(content="Done."),
+            ]
         )
     )
 
@@ -86,18 +112,21 @@ def test_run_fetches_context_and_pays(client):
     assert result["payment"]["amount_cents"] == 42000
     system, user = llm.observed[0]
     assert system.content == client.get("/api/agent-instructions").json()["claim"]
-    prompt = user.text
+    assert "CLM-1001" in user.text
+    assert "## " not in user.text
+    assert "Trip Delay" not in user.text
+    evidence = llm.observed[1][-1].text
     assert all(
-        term in prompt
+        term in evidence
         for term in (
             '"previous_claims"',
             '"documents"',
             '"add_ons"',
             '"plan": "premium"',
             "Meridian Air",
-            "## 12. Definitions",
         )
     )
+    assert llm.observed[2][-1].text.startswith("policy_wording 3. Trip Delay")
     assert (
         client.post("/api/agent-instructions", json={"text": "Changed"}).status_code
         == 405
@@ -106,7 +135,7 @@ def test_run_fetches_context_and_pays(client):
     assert [event["event_type"] for event in detail["activity"]] == [
         "started",
         "claim_read",
-        *["section_read"] * 12,
+        "section_read",
         "decided",
         "paid",
     ]
@@ -133,7 +162,7 @@ def test_dispositions(client, payout, outcome, section, status):
 
 
 def test_bad_or_missing_decision_releases_claim(client):
-    bad = stub(section=42)
+    bad = stub(section=42, read_section=3)
     with pytest.raises(main.RunError, match="without recording a decision"):
         main.run("CLM-1001", "bad-section", RUN, bad)
     assert "Decision rejected" in bad.observed[-1][-1].text
@@ -220,11 +249,220 @@ def test_model_settings(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.delenv("MODEL_NAME", raising=False)
     configured = main.model()
-    assert configured.model_name == "openai/gpt-6-luna"
+    assert configured.model_name == "deepseek/deepseek-v4.1-flash"
     assert configured.openai_api_base == "https://openrouter.ai/api/v1"
     assert configured.reasoning_effort == "low"
+    assert configured.request_timeout == 90
+    assert configured.max_retries == 2
+    middleware = main.claim_middleware(lambda: 0.0)
+    assert not any(isinstance(item, ModelRetryMiddleware) for item in middleware)
+    assert any(isinstance(item, ModelCallLimitMiddleware) for item in middleware)
     monkeypatch.setenv("MODEL_NAME", "openrouter/free")
     assert main.model().model_name == "openrouter/free"
     monkeypatch.delenv("OPENROUTER_API_KEY")
     with pytest.raises(main.RunError, match="OPENROUTER_API_KEY"):
         main.model()
+
+
+def script(*messages):
+    return StubModel(messages=iter([*messages, AIMessage(content="Done.")]))
+
+
+DECISION_ARGS = {
+    "outcome": "approve",
+    "payout_cents": 42000,
+    "reason_sentences": ["The delay is covered.", "Receipts support the amount."],
+    "policy_section": 3,
+}
+
+
+def activity(client, claim_id="CLM-1001"):
+    return client.get(f"/api/claims/{claim_id}").json()["activity"]
+
+
+def test_claim_agent_searches_and_reads_what_it_needs(client):
+    llm = script(
+        call("get_claim"),
+        call("search_documents", query="meals without receipts"),
+        call("read_section", document="policy_wording", number=3),
+        call("read_section", document="claims_manual", number=10),
+        call("record_decision", **DECISION_ARGS),
+    )
+    result = main.run("CLM-1001", "thread-1", RUN, llm)
+    assert result["payment"]["amount_cents"] == 42000
+    first = llm.observed[0][1].text
+    assert "Meals without receipts" not in first
+    assert "Trip Delay" not in first
+    events = [(event["event_type"], event["detail"]) for event in activity(client)]
+    assert events == [
+        ("started", ""),
+        ("claim_read", ""),
+        ("document_searched", "meals without receipts"),
+        ("section_read", "Policy wording 3. Trip Delay"),
+        ("section_read", "Claims manual 10. Meals without receipts"),
+        ("decided", ""),
+        ("paid", ""),
+    ]
+
+
+def test_deciding_before_reading_is_refused_then_corrected(client):
+    llm = script(
+        call("record_decision", **DECISION_ARGS),
+        *reads(),
+        call("record_decision", **DECISION_ARGS),
+    )
+    result = main.run("CLM-1001", "thread-1", RUN, llm)
+    assert result["status"] == "decided"
+    assert "Decision refused: Read the claim" in llm.observed[1][-1].text
+
+
+def test_deciding_twice_saves_one_decision(client):
+    llm = script(
+        *reads(),
+        call("record_decision", **DECISION_ARGS),
+        call("record_decision", **{**DECISION_ARGS, "payout_cents": 1}),
+    )
+    result = main.run("CLM-1001", "thread-1", RUN, llm)
+    assert result["decision"]["payout_cents"] == 42000
+    saved = client.get("/api/claims/CLM-1001").json()
+    assert saved["failed_attempts"] == 0
+    assert [event["event_type"] for event in saved["activity"]].count("decided") == 1
+
+
+def never_reads():
+    while True:
+        yield call("record_decision", **DECISION_ARGS)
+
+
+def raises(error):
+    def messages():
+        raise error
+        yield
+
+    return messages()
+
+
+def stops_without_deciding():
+    yield from reads()
+    yield AIMessage(content="I am not sure.")
+
+
+@pytest.mark.parametrize(
+    ("messages", "clock", "reason"),
+    [
+        (raises(RuntimeError("model unavailable")), None, "model unavailable"),
+        (
+            raises(openai.APITimeoutError(request=httpx2.Request("POST", "https://x"))),
+            None,
+            "timeout",
+        ),
+        (stops_without_deciding(), count(step=1000).__next__, "claim budget spent"),
+        (never_reads(), None, "model call limit reached"),
+        (
+            stops_without_deciding(),
+            None,
+            "The agent finished without recording a decision",
+        ),
+    ],
+)
+def test_failures_release_the_claim_with_a_reason(client, messages, clock, reason):
+    llm = StubModel(messages=messages)
+    options = {"clock": clock} if clock else {}
+    with pytest.raises(main.ClaimFailed) as failed:
+        main.run("CLM-1001", "thread-1", RUN, llm, **options)
+    assert failed.value.reason == reason
+    assert not failed.value.left_for_handler
+    saved = client.get("/api/claims/CLM-1001").json()
+    assert saved["status"] == "waiting"
+    assert saved["decision"] is None
+    assert saved["failed_attempts"] == 1
+    assert saved["activity"][-1]["detail"] == reason
+    if reason == "model call limit reached":
+        assert len(llm.observed) == main.CLAIM_CALL_LIMIT
+
+
+def test_second_failure_leaves_the_claim_for_a_handler(client):
+    for attempt in ("first", "second"):
+        llm = StubModel(messages=raises(RuntimeError("model unavailable")))
+        with pytest.raises(main.ClaimFailed) as failed:
+            main.run("CLM-1001", attempt, RUN, llm)
+    assert failed.value.left_for_handler
+    assert client.get("/api/claims/CLM-1001").json()["status"] == "needs_handler"
+    with pytest.raises(main.ClaimRefused, match="needs handler"):
+        main.run("CLM-1001", "third", RUN, stub())
+
+
+def test_interrupted_run_stops_the_claim_agent(client):
+    def interrupted():
+        yield call("get_claim")
+        client.post(f"/api/runs/{RUN}/interrupt", json={"summary": "Stopped"})
+        yield call("read_section", document="policy_wording", number=3)
+        yield call("record_decision", **DECISION_ARGS)
+
+    with pytest.raises(main.RunInterrupted):
+        main.run("CLM-1001", "thread-1", RUN, StubModel(messages=interrupted()))
+    saved = client.get("/api/claims/CLM-1001").json()
+    assert saved["status"] == "waiting"
+    assert saved["failed_attempts"] == 0
+    assert saved["decision"] is None
+
+
+def test_refused_claims_are_not_started(client):
+    main.run("CLM-1001", "thread-1", RUN, stub())
+    with pytest.raises(main.ClaimRefused, match="decided"):
+        main.run("CLM-1001", "thread-2", RUN, stub())
+    with pytest.raises(main.ClaimRefused, match="Claim not found"):
+        main.run("CLM-9999", "thread-3", RUN, stub())
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome", "payout", "paid", "line"),
+    [
+        ("decided", "approve", 42000, True, "CLM-1001: approve, $420.00 (paid)"),
+        ("decided", "decline", 0, False, "CLM-1001: decline, $0.00 (decided)"),
+        ("decided", "refer", 0, False, "CLM-1001: refer, $0.00 (decided)"),
+        (
+            "waiting_for_sign_off",
+            "approve",
+            100001,
+            False,
+            "CLM-1001: approve, $1,000.01 (waiting for sign-off)",
+        ),
+        (
+            "decided",
+            "approve",
+            42000,
+            False,
+            "CLM-1001: approve, $420.00 (payment failed, decision kept)",
+        ),
+    ],
+)
+def test_report_lines(status, outcome, payout, paid, line):
+    claim = {
+        "claim_id": "CLM-1001",
+        "status": status,
+        "decision": {"outcome": outcome, "payout_cents": payout},
+        "payment": {"amount_cents": payout} if paid else None,
+    }
+    assert main.report(claim) == line
+
+
+def test_failed_payment_keeps_the_decision_and_reports_it(client, monkeypatch):
+    def transport(request):
+        if request.url.path.endswith("/payment"):
+            return httpx.Response(503)
+        return relay(client, request)
+
+    monkeypatch.setattr(
+        main,
+        "backend",
+        lambda: httpx.Client(
+            base_url="http://testserver", transport=httpx.MockTransport(transport)
+        ),
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        main.run("CLM-1001", "thread-1", RUN, stub())
+    saved = client.get("/api/claims/CLM-1001").json()
+    assert saved["status"] == "decided"
+    assert saved["failed_attempts"] == 0
+    assert main.report(saved).endswith("(payment failed, decision kept)")

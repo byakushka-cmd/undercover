@@ -69,7 +69,7 @@ The model calls, the claim attempt and the run are bounded at three levels, and 
 | Level | Limit | Worst case |
 | --- | --- | --- |
 | One model call | `ChatOpenAI(timeout=90, max_retries=2)`. No `ModelRetryMiddleware`, because stacking it on the client's own retries would multiply them (3 × 3). | About 5 minutes, at 3 tries of 90 seconds with backoff |
-| One claim attempt | `CLAIM_ATTEMPT_BUDGET` of 5 minutes on the wall clock, checked by a `before_model` middleware, and `ModelCallLimitMiddleware(run_limit=20, exit_behavior="error")`. Running out of budget raises, and the attempt counts as a failure. `recursion_limit` is set to `2 × 20 + 5`, so the call limit is always the one reached first. The pilot's 16 is too low for a claim agent that reads several sections. | About 10 minutes: the budget plus one model call already running |
+| One claim attempt | `CLAIM_ATTEMPT_BUDGET` of 5 minutes on the wall clock, checked by a `before_model` middleware, and `ModelCallLimitMiddleware(run_limit=20, exit_behavior="error")`. Running out of budget raises, and the attempt counts as a failure. `recursion_limit` is set to `6 × (20 + 1)`, so the call limit is always the one reached first. Each middleware hook is a graph step of its own, so a round of one model call and its tools takes up to 6 steps. The first draft's `2 × 20 + 5` was too low; a test caught it. The pilot's 16 is too low for a claim agent that reads several sections. | About 10 minutes: the budget plus one model call already running |
 | One run | `runs.deadline_at` is set by the backend to the start time plus 10 minutes, plus 20 minutes for each claim allowed by `max_claims`. After the deadline, `start_claim` refuses every claim, including retries, with `409` "run budget spent". The completion check doesn't change, so a run with claims still missed can't finish. It is interrupted with the fallback summary. The queue agent's model-call limit is `4 × max_claims + 10`. | The deadline, plus one claim attempt and one model call |
 
 The middleware and the backend each take an injectable clock, so the tests can run out a budget without waiting.
@@ -235,21 +235,21 @@ Turn `run` into the claim agent. It starts from a clean thread, looks things up 
 - Its tools, each bound to its claim and thread, are `get_claim`, `search_documents`, `list_sections`, `read_section` and `record_decision`. They call the recorded operations from Phase 2. It has no tool to pay, sign off or touch another claim.
 - **Model settings:**
   - `DEFAULT_MODEL` becomes `deepseek/deepseek-v4.1-flash` with low reasoning effort, and `MODEL_NAME` still overrides it.
-  - The model and step limits are those in Budgets: `ChatOpenAI(timeout=90, max_retries=2)`, `ModelCallLimitMiddleware(run_limit=20, exit_behavior="error")`, `recursion_limit=45`, and a `ClaimBudget` `before_model` middleware with an injectable clock.
+  - The model and step limits are those in Budgets: `ChatOpenAI(timeout=90, max_retries=2)`, `ModelCallLimitMiddleware(run_limit=20, exit_behavior="error")`, `recursion_limit=126`, and a `ClaimBudget` `before_model` middleware with an injectable clock.
 - **Outcomes:** `run` returns the claim, or raises `ClaimFailed(reason)` after releasing it. The pilot's decision check, its recovery from a lost response and its payment step stay as they are. `report(claim) -> str` gives the one-line result.
 
 ### Success criteria
 
-- [ ] `uv run pytest -q` passes the claim-agent tests on stub models.
-- [ ] **A normal claim:** a scripted claim agent reads the claim, searches, reads wording section 3 and manual section 10, then decides citing section 3. The activity shows those reads with their details, followed by `decided`, and the claim is paid once.
-- [ ] **Context:** the first message contains the claim ID and no text from either document. The system prompt equals the `claim` instructions. The tools bound to the model are exactly the five above.
-- [ ] **A model that ignores the rules:**
+- [x] `uv run pytest -q` passes the claim-agent tests on stub models.
+- [x] **A normal claim:** a scripted claim agent reads the claim, searches, reads wording section 3 and manual section 10, then decides citing section 3. The activity shows those reads with their details, followed by `decided`, and the claim is paid once.
+- [x] **Context:** the first message contains the claim ID and no text from either document. The system prompt equals the `claim` instructions. The tools bound to the model are exactly the five above.
+- [x] **A model that ignores the rules:**
   - Deciding before any read gets the `409` as a tool result. A model that then reads and decides again succeeds.
   - A model that never reads ends at the call limit as a failure, with no decision.
   - A model that calls `record_decision` twice saves one decision, and the attempt is not counted as a failure.
-- [ ] **Failures each release with a reason:** a model that raises, one that times out (a stub that sleeps against a short timeout), one that runs out its budget (clock moved forward), one that hits 20 calls and one that finishes with no decision. Each counts as a failure, with a detail naming the reason.
-- [ ] **One-line reports:** `report` gives the expected line for a paid approval, a decline, a referral, an approval waiting for sign-off, and a payment failure with the decision kept. A failed payment doesn't release the claim.
-- [ ] **Model settings:** the tests confirm the default model, low reasoning effort, `timeout` 90, `max_retries` 2, no `ModelRetryMiddleware`, and `MODEL_NAME=openrouter/free` as an override. No test calls a model.
+- [x] **Failures each release with a reason:** a model that raises, one that times out (a stub that raises the `APITimeoutError` that `ChatOpenAI` raises once its timeout passes; a stub makes no network call, so it can't wait out the real timeout), one that runs out its budget (clock moved forward), one that hits 20 calls and one that finishes with no decision. Each counts as a failure, with a detail naming the reason.
+- [x] **One-line reports:** `report` gives the expected line for a paid approval, a decline, a referral, an approval waiting for sign-off, and a payment failure with the decision kept. A failed payment doesn't release the claim.
+- [x] **Model settings:** the tests confirm the default model, low reasoning effort, `timeout` 90, `max_retries` 2, no `ModelRetryMiddleware`, and `MODEL_NAME=openrouter/free` as an override. No test calls a model.
 
 ## Phase 4 — The queue agent and the CLI
 
