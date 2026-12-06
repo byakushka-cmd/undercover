@@ -40,17 +40,28 @@ export interface Handler {
 export type EventType =
   | "started"
   | "claim_read"
-  | "policy_wording_read"
+  | "document_searched"
+  | "section_read"
   | "decided"
   | "failed"
+  | "interrupted"
+  | "left_for_handler"
   | "signed_off"
   | "paid";
 
-interface Activity {
+export interface Activity {
   event_id: number;
   thread_id: string | null;
   event_type: EventType;
+  detail: string;
+  document: string | null;
+  section: number | null;
   occurred_at: string;
+}
+
+export interface Instructions {
+  queue: string;
+  claim: string;
 }
 
 interface ClaimItem {
@@ -146,9 +157,7 @@ export function loadClaim(
   return request(`/api/claims/${encodeURIComponent(id)}`, { signal });
 }
 
-export function loadInstructions(
-  signal: AbortSignal,
-): Promise<{ text: string }> {
+export function loadInstructions(signal: AbortSignal): Promise<Instructions> {
   return request("/api/agent-instructions", { signal });
 }
 

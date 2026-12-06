@@ -53,6 +53,12 @@ def release(client, claim_id, thread_id="t1", reason="timeout"):
 
 
 def decide(client, claim_id, thread_id="t1", **changes):
+    section = changes.get("policy_section", DECISION["policy_section"])
+    client.post(f"/api/claims/{claim_id}/read", json={"thread_id": thread_id})
+    client.post(
+        f"/api/claims/{claim_id}/sections",
+        json={"thread_id": thread_id, "document": "policy_wording", "number": section},
+    )
     return client.post(
         f"/api/claims/{claim_id}/decision",
         json={**DECISION, "thread_id": thread_id, **changes},

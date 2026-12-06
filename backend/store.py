@@ -1,7 +1,6 @@
 """SQLite storage for the claims pilot."""
 
 import json
-import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -9,7 +8,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from backend.schemas import ClaimDetail, ClaimSummary, PolicyWording
+from backend.documents import Document
+from backend.schemas import ClaimDetail, ClaimSummary
 
 ROOT = Path(__file__).resolve().parents[1]
 SEED_FILES = (
@@ -20,6 +20,7 @@ SEED_FILES = (
     "handlers.json",
     "claims.json",
     "policy_wording.md",
+    "claims_manual.md",
 )
 MONEY_FIELDS = {
     "amount",
@@ -183,13 +184,19 @@ class Store:
         self.now = lambda: datetime.now(UTC)
         company = self._read("company.json")
         self.approval_limit_cents = _cents(company["payout_approval_limit"])
-        wording = self._read_text("policy_wording.md")
-        self.wording = PolicyWording(
-            version=company["policy_wording_version"], text=wording
+        self.wording = Document.parse(
+            "policy_wording",
+            company["policy_wording_version"],
+            self._read_text("policy_wording.md"),
         )
+        self.manual = Document.parse(
+            "claims_manual",
+            company["claims_manual_version"],
+            self._read_text("claims_manual.md"),
+        )
+        self.documents = {"policy_wording": self.wording, "claims_manual": self.manual}
         self.policy_sections = {
-            int(section): title
-            for section, title in re.findall(r"^## (\d+)\. (.+)$", wording, re.M)
+            number: section.title for number, section in self.wording.sections.items()
         }
 
     def _read_text(self, name: str) -> str:

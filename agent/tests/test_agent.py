@@ -85,7 +85,7 @@ def test_run_fetches_context_and_pays(client):
     assert result["decision"]["policy_section"] == 3
     assert result["payment"]["amount_cents"] == 42000
     system, user = llm.observed[0]
-    assert system.content == client.get("/api/agent-instructions").json()["text"]
+    assert system.content == client.get("/api/agent-instructions").json()["claim"]
     prompt = user.text
     assert all(
         term in prompt
@@ -106,7 +106,7 @@ def test_run_fetches_context_and_pays(client):
     assert [event["event_type"] for event in detail["activity"]] == [
         "started",
         "claim_read",
-        "policy_wording_read",
+        *["section_read"] * 12,
         "decided",
         "paid",
     ]

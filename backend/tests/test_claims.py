@@ -42,10 +42,15 @@ def test_seed_queue_and_detail(client):
 
 
 def test_wording_and_api_boundaries(client):
-    wording = client.get("/api/policy-wording").json()
+    wording = client.get("/api/documents/policy_wording/sections").json()
     assert wording["version"] == "2026.1"
-    assert wording["text"].count("\n## ") == 12
-    for path in ("/data/evals/decisions.json", "/api/evals", "/api/claims-manual"):
+    assert len(wording["sections"]) == 12
+    for path in (
+        "/data/evals/decisions.json",
+        "/api/evals",
+        "/api/claims-manual",
+        "/api/documents/evals/sections",
+    ):
         assert client.get(path).status_code == 404
 
 
@@ -79,6 +84,7 @@ def test_failed_import_rolls_back_and_seed_reads_are_allowlisted(tmp_path, monke
         "handlers.json",
         "claims.json",
         "policy_wording.md",
+        "claims_manual.md",
     }
     assert set(SEED_FILES) == expected_files
     for filename in expected_files:
@@ -109,6 +115,15 @@ CLAIM = "/api/claims/CLM-1001"
 THREAD = {"thread_id": "first-run"}
 START = {**THREAD, "run_id": "run-1"}
 RELEASE = {**THREAD, "reason": "Test failure"}
+
+
+def start_and_read(client):
+    assert client.post(f"{CLAIM}/start", json=START).status_code == 200
+    assert client.post(f"{CLAIM}/read", json=THREAD).status_code == 200
+    section = {**THREAD, "document": "policy_wording", "number": 3}
+    assert client.post(f"{CLAIM}/sections", json=section).status_code == 200
+
+
 DECISION = {
     **THREAD,
     "outcome": "approve",
@@ -166,7 +181,7 @@ def test_invalid_decision_inputs(client, patch):
 
 @pytest.mark.parametrize("amount", [99999, 100000, 100001])
 def test_payment_boundary(client, amount):
-    assert client.post(f"{CLAIM}/start", json=START).status_code == 200
+    start_and_read(client)
     decision = client.post(
         f"{CLAIM}/decision", json={**DECISION, "payout_cents": amount}
     )
@@ -227,7 +242,7 @@ def test_payment_boundary(client, amount):
 @pytest.mark.parametrize("outcome", ["decline", "refer"])
 def test_payment_requires_approval(client, outcome):
     assert client.post(f"{CLAIM}/payment", json={"amount_cents": 1}).status_code == 409
-    assert client.post(f"{CLAIM}/start", json=START).status_code == 200
+    start_and_read(client)
     decision = client.post(
         f"{CLAIM}/decision", json={**DECISION, "outcome": outcome, "payout_cents": 0}
     )

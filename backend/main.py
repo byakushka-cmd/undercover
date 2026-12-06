@@ -10,10 +10,8 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from backend import runs, workflow
-from backend.instructions import INSTRUCTIONS
+from backend.instructions import CLAIM, QUEUE
 from backend.schemas import (
-    Activity,
-    ActivityInput,
     ClaimDetail,
     ClaimState,
     ClaimSummary,
@@ -23,14 +21,19 @@ from backend.schemas import (
     Instructions,
     Payment,
     PaymentInput,
-    PolicyWording,
     ReleaseInput,
     Run,
     RunInput,
+    SearchInput,
+    SearchResult,
+    SectionInput,
+    SectionList,
+    SectionText,
     SignOffInput,
     SignOffResult,
     StartInput,
     SummaryInput,
+    ThreadInput,
     TodosInput,
 )
 from backend.store import ROOT, MissingRecord, Store
@@ -81,10 +84,13 @@ def get_claim(claim_id: str, store: Database) -> ClaimDetail:
     return store.get_claim(claim_id)
 
 
-@app.get("/api/policy-wording", operation_id="get_policy_wording")
-def get_policy_wording(store: Database) -> PolicyWording:
-    """Read the current policy wording."""
-    return store.wording
+@app.get("/api/documents/{document}/sections", operation_id="list_document_sections")
+def list_document_sections(document: str, store: Database) -> SectionList:
+    """List the numbered sections of the policy wording or the claims manual."""
+    source = store.documents.get(document)
+    if source is None:
+        raise MissingRecord("Document not found")
+    return source.listing()
 
 
 @app.exception_handler(workflow.WorkflowConflict)
@@ -141,20 +147,30 @@ def pay_claim(claim_id: str, body: PaymentInput, store: Database) -> Payment:
 
 @app.get("/api/agent-instructions", operation_id="get_agent_instructions")
 def get_agent_instructions() -> Instructions:
-    """Read the instructions used by the UnderCover Agent."""
-    return Instructions(text=INSTRUCTIONS)
+    """Read the instructions for running the queue and for working a claim."""
+    return Instructions(queue=QUEUE, claim=CLAIM)
 
 
-@app.post(
-    "/api/claims/{claim_id}/activity",
-    operation_id="record_claim_activity",
-    status_code=201,
-)
-def record_claim_activity(
-    claim_id: str, body: ActivityInput, store: Database
-) -> Activity:
-    """Record an observable step in the active agent run."""
-    return workflow.record_activity(store, claim_id, body.thread_id, body.event_type)
+@app.post("/api/claims/{claim_id}/read", operation_id="read_claim")
+def read_claim(claim_id: str, body: ThreadInput, store: Database) -> ClaimDetail:
+    """Read a claim for the agent thread that holds it."""
+    return workflow.read_claim(store, claim_id, body.thread_id)
+
+
+@app.post("/api/claims/{claim_id}/search", operation_id="search_documents")
+def search_documents(
+    claim_id: str, body: SearchInput, store: Database
+) -> list[SearchResult]:
+    """Search the policy wording and the claims manual while working a claim."""
+    return workflow.search_documents(store, claim_id, body.thread_id, body.query)
+
+
+@app.post("/api/claims/{claim_id}/sections", operation_id="read_section")
+def read_section(claim_id: str, body: SectionInput, store: Database) -> SectionText:
+    """Read one section of a document while working a claim."""
+    return workflow.read_section(
+        store, claim_id, body.thread_id, body.document, body.number
+    )
 
 
 @app.post("/api/runs", operation_id="start_run", status_code=201)

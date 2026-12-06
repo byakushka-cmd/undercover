@@ -214,14 +214,14 @@ Let the claim agent find and read only the parts of the wording and the manual i
 
 ### Success criteria
 
-- [ ] `uv run pytest -q` passes the document, read, search, decision and instructions tests.
-- [ ] **Sections:** the claims manual lists 14 sections at version 2026.2, with "Wild animals" among the topics of section 7. The wording lists 12 sections at version 2026.1. Section 99 and document `evals` return `404`.
-- [ ] **Search:** `monkey` ranks manual section 7 first, and `meals without receipts` returns manual section 10. An empty query returns `422`.
-- [ ] **Recorded reads:** `read_section` for manual section 9 returns its text and adds exactly one `section_read` event, for document `claims_manual` and section 9. A read by a thread that doesn't own the claim, or whose run is interrupted, returns `409` and records nothing.
-- [ ] **Reads before a decision:** a decision from a thread that hasn't read the claim returns `409`. So does one that cites section 3 after reading only section 5. A decision from another thread that read section 3 also returns `409`. After this thread reads the claim and section 3, the same decision succeeds.
-- [ ] **`data/evals/` stays closed:** `/data/evals/decisions.json`, `/api/evals` and `/api/documents/evals/sections` each return `404`. The seed allowlist lists the seven pilot files plus `claims_manual.md`.
-- [ ] **Instructions:** `GET /api/agent-instructions` returns non-empty `queue` and `claim` texts. Neither contains a claim ID from the queue.
-- [ ] **`docs/SPEC.md`:** it names the claims manual under the rules and no longer lists it under "Not for now".
+- [x] `uv run pytest -q` passes the document, read, search, decision and instructions tests.
+- [x] **Sections:** the claims manual lists 14 sections at version 2026.2, with "Wild animals" among the topics of section 7. The wording lists 12 sections at version 2026.1. Section 99 and document `evals` return `404`.
+- [x] **Search:** `monkey` ranks manual section 7 first, and `meals without receipts` returns manual section 10. An empty query returns `422`.
+- [x] **Recorded reads:** `read_section` for manual section 9 returns its text and adds exactly one `section_read` event, for document `claims_manual` and section 9. A read by a thread that doesn't own the claim, or whose run is interrupted, returns `409` and records nothing.
+- [x] **Reads before a decision:** a decision from a thread that hasn't read the claim returns `409`. So does one that cites section 3 after reading only section 5. A decision from another thread that read section 3 also returns `409`. After this thread reads the claim and section 3, the same decision succeeds.
+- [x] **`data/evals/` stays closed:** `/data/evals/decisions.json`, `/api/evals` and `/api/documents/evals/sections` each return `404`. The seed allowlist lists the seven pilot files plus `claims_manual.md`.
+- [x] **Instructions:** `GET /api/agent-instructions` returns non-empty `queue` and `claim` texts. Neither contains a claim ID from the queue.
+- [x] **`docs/SPEC.md`:** it names the claims manual under the rules and no longer lists it under "Not for now".
 
 ## Phase 3 — The claim agent
 

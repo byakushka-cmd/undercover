@@ -17,7 +17,9 @@ test("a paused agent exposes live activity and pays a standard approval", async 
     await expect(
       page.getByText("Read claim, policy and customer history"),
     ).toBeVisible();
-    await expect(page.getByText("Read the policy wording")).toBeVisible();
+    await expect(
+      page.getByText("Read Policy wording 3. Trip Delay"),
+    ).toBeVisible();
     await expect(page.getByText("No decision recorded.")).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Sign off and pay" }),

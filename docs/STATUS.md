@@ -19,7 +19,8 @@ Open the dashboard at `http://localhost:5173`. The FastAPI operations are docume
 The harness from `docs/PLAN_HARNESS.md` is being built on `chana_Blinder/day_5`. Phase 1 is done: the backend records runs of the agent with a cap, a time budget and a to-do list, recovers a run that went silent, counts failed attempts and leaves a claim that fails twice for a handler (status `needs_handler`).
 
 - `uv run -m backend.reseed` rebuilds the database from `data/`. It refuses while a run is still running. A database from the pilot is refused at startup until it is reseeded.
-- Until Phase 4, the CLI opens a run for each command and works claims in queue order as before.
+- Phase 2 is done: the policy wording and the claims manual are served by section (`GET /api/documents/{document}/sections`). The agent reads a claim, searches and reads sections only through recorded operations on the claim it holds, and a decision needs the claim and the cited wording section read by the same thread. The instructions page shows the instructions for running the queue and for working a claim.
+- Until Phase 3, the agent still reads every wording section before deciding. Until Phase 4, the CLI opens a run for each command and works claims in queue order as before.
 
 ## Run the UnderCover Agent
 

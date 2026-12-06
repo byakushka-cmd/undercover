@@ -81,6 +81,9 @@ const claim = {
       event_id: 1,
       thread_id: "run",
       event_type: "claim_read",
+      detail: "",
+      document: null,
+      section: null,
       occurred_at: "2026-06-24T11:29:00Z",
     },
   ],
@@ -207,12 +210,20 @@ it("shows the canonical instructions without editing controls", async () => {
   go("#/instructions");
   vi.stubGlobal(
     "fetch",
-    vi
-      .fn()
-      .mockResolvedValue(Response.json({ text: "Use the published policy." })),
+    vi.fn().mockResolvedValue(
+      Response.json({
+        queue: "Work the waiting claims.",
+        claim: "Use the published policy.",
+      }),
+    ),
   );
   render(<App />);
   expect(await screen.findByText("Use the published policy.")).toBeTruthy();
+  expect(screen.getByText("Work the waiting claims.")).toBeTruthy();
+  expect(
+    screen.getByRole("heading", { name: "Running the queue" }),
+  ).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Working a claim" })).toBeTruthy();
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
 });

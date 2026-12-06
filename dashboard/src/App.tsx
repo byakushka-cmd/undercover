@@ -31,7 +31,16 @@ function Instructions() {
       )}
       {!value && !error && <p role="status">Loading instructions…</p>}
       {value && (
-        <section className="panel section instructions">{value.text}</section>
+        <>
+          <section className="panel section">
+            <h2>Running the queue</h2>
+            <p className="instructions">{value.queue}</p>
+          </section>
+          <section className="panel section">
+            <h2>Working a claim</h2>
+            <p className="instructions">{value.claim}</p>
+          </section>
+        </>
       )}
     </>
   );

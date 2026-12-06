@@ -112,15 +112,20 @@ def _invoke(
         response.raise_for_status()
         return "Decision saved."
 
-    claim = _get(client, path)
-    _post(
-        client, f"{path}/activity", {"thread_id": thread_id, "event_type": "claim_read"}
-    )
-    wording = _get(client, "/api/policy-wording")
-    _post(
-        client,
-        f"{path}/activity",
-        {"thread_id": thread_id, "event_type": "policy_wording_read"},
+    claim = _post(client, f"{path}/read", {"thread_id": thread_id})
+    listing = _get(client, "/api/documents/policy_wording/sections")["sections"]
+    wording = "\n\n".join(
+        f"## {section['number']}. {section['title']}\n\n"
+        + _post(
+            client,
+            f"{path}/sections",
+            {
+                "thread_id": thread_id,
+                "document": "policy_wording",
+                "number": section["number"],
+            },
+        )["text"]
+        for section in listing
     )
     instructions = _get(client, "/api/agent-instructions")
     evidence = {key: claim[key] for key in EVIDENCE_FIELDS}
@@ -129,10 +134,10 @@ def _invoke(
     content = (
         f"Claim evidence (money fields ending in _cents are integer USD cents):\n"
         f"{json.dumps(evidence, ensure_ascii=False)}\n\n"
-        f"Published policy wording:\n{wording['text']}"
+        f"Published policy wording:\n{wording}"
     )
     agent = create_agent(
-        llm or model(), tools=[record_decision], system_prompt=instructions["text"]
+        llm or model(), tools=[record_decision], system_prompt=instructions["claim"]
     )
     agent.invoke(
         {"messages": [{"role": "user", "content": content}]},

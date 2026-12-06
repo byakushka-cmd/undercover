@@ -3,8 +3,10 @@
 import sqlite3
 from typing import NamedTuple
 
+from backend.documents import search
 from backend.schemas import (
     Activity,
+    ClaimDetail,
     ClaimState,
     ClaimStatus,
     Decision,
@@ -13,6 +15,8 @@ from backend.schemas import (
     EventType,
     Handler,
     Payment,
+    SearchResult,
+    SectionText,
     SignOff,
     SignOffResult,
 )
@@ -216,6 +220,7 @@ def decide(store: Store, claim_id: str, data: DecisionInput) -> DecisionResult:
     )
     with store.connect(write=True) as connection:
         owned_claim(store, connection, claim_id, data.thread_id)
+        _require_reads(connection, claim_id, data.thread_id, data.policy_section)
         connection.execute(
             """INSERT INTO decisions VALUES
                (:claim_id, :outcome, :payout_cents, :reason, :policy_section,
@@ -295,10 +300,56 @@ def pay(store: Store, claim_id: str, amount_cents: int) -> Payment:
         return Payment(amount_cents=amount_cents, paid_at=paid_at)
 
 
-def record_activity(
-    store: Store, claim_id: str, thread_id: str, event_type: EventType
-) -> Activity:
-    """Record an observable agent action for its active claim."""
+def _require_reads(
+    connection: sqlite3.Connection, claim_id: str, thread_id: str, section: int
+) -> None:
+    reads = connection.execute(
+        """SELECT event_type, document, section FROM claim_activity
+           WHERE claim_id = ? AND thread_id = ?""",
+        (claim_id, thread_id),
+    ).fetchall()
+    if not any(read["event_type"] == "claim_read" for read in reads):
+        raise WorkflowConflict("Read the claim before deciding it")
+    if not any(
+        read["event_type"] == "section_read"
+        and read["document"] == "policy_wording"
+        and read["section"] == section
+        for read in reads
+    ):
+        raise WorkflowConflict(
+            f"Read policy wording section {section} before citing it"
+        )
+
+
+def _record(store: Store, claim_id: str, event: Event) -> None:
     with store.connect(write=True) as connection:
-        owned_claim(store, connection, claim_id, thread_id)
-        return add_event(store, connection, Event(claim_id, thread_id, event_type))
+        owned_claim(store, connection, claim_id, event.thread_id or "")
+        add_event(store, connection, event)
+
+
+def read_claim(store: Store, claim_id: str, thread_id: str) -> ClaimDetail:
+    """Read a claim for the thread that holds it, and record the read."""
+    _record(store, claim_id, Event(claim_id, thread_id, "claim_read"))
+    return store.get_claim(claim_id)
+
+
+def search_documents(
+    store: Store, claim_id: str, thread_id: str, query: str
+) -> list[SearchResult]:
+    """Search both documents for the thread that holds a claim, and record it."""
+    _record(store, claim_id, Event(claim_id, thread_id, "document_searched", query))
+    return search(list(store.documents.values()), query)
+
+
+def read_section(
+    store: Store, claim_id: str, thread_id: str, document: str, number: int
+) -> SectionText:
+    """Read one section for the thread that holds a claim, and record it."""
+    source = store.documents.get(document)
+    if source is None or number not in source.sections:
+        raise MissingRecord("Section not found")
+    event = Event(
+        claim_id, thread_id, "section_read", source.label(number), document, number
+    )
+    _record(store, claim_id, event)
+    return source.section(number)

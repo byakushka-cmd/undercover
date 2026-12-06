@@ -15,7 +15,8 @@ Cents = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
 EventType = Literal[
     "started",
     "claim_read",
-    "policy_wording_read",
+    "document_searched",
+    "section_read",
     "decided",
     "failed",
     "interrupted",
@@ -87,11 +88,6 @@ class ClaimDetail(ClaimSummary):
     activity: list[Activity]
 
 
-class PolicyWording(BaseModel):
-    version: str
-    text: str
-
-
 class Handler(BaseModel):
     handler_id: str
     name: str
@@ -143,11 +139,44 @@ class SignOffResult(ClaimState):
 
 
 class Instructions(BaseModel):
+    queue: str
+    claim: str
+
+
+class SectionHeading(BaseModel):
+    number: int
+    title: str
+    topics: list[str]
+
+
+class SectionList(BaseModel):
+    document: str
+    version: str
+    sections: list[SectionHeading]
+
+
+class SectionText(BaseModel):
+    document: str
+    version: str
+    number: int
+    title: str
     text: str
 
 
-class ActivityInput(ThreadInput):
-    event_type: Literal["claim_read", "policy_wording_read"]
+class SearchResult(BaseModel):
+    document: str
+    number: int
+    title: str
+    snippet: str
+
+
+class SearchInput(ThreadInput):
+    query: Text
+
+
+class SectionInput(ThreadInput):
+    document: Text
+    number: int
 
 
 class RunInput(BaseModel):

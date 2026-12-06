@@ -1,4 +1,4 @@
-import type { EventType, Outcome, Status } from "./api";
+import type { Activity, EventType, Outcome, Status } from "./api";
 
 export const statusLabels = {
   waiting: "Waiting",
@@ -16,12 +16,24 @@ export const outcomeLabels = {
 export const eventLabels = {
   started: "Started working the claim",
   claim_read: "Read claim, policy and customer history",
-  policy_wording_read: "Read the policy wording",
+  document_searched: "Searched the documents for",
+  section_read: "Read",
   decided: "Recorded the decision",
-  failed: "Run failed and returned to the queue",
+  failed: "Attempt failed",
+  interrupted: "Run interrupted; returned to the queue",
+  left_for_handler: "Left for a handler after two failed attempts",
   signed_off: "Handler signed off",
   paid: "Recorded simulated payment",
 } satisfies Record<EventType, string>;
+
+export function eventText(event: Activity) {
+  const label = eventLabels[event.event_type];
+  if (!event.detail) return label;
+  if (event.event_type === "document_searched")
+    return `${label} “${event.detail}”`;
+  if (event.event_type === "section_read") return `${label} ${event.detail}`;
+  return `${label}: ${event.detail}`;
+}
 
 const dollars = new Intl.NumberFormat("en-US", {
   style: "currency",

@@ -5,7 +5,7 @@ import { ClaimActions } from "./ClaimActions";
 import {
   displayDate,
   displayTime,
-  eventLabels,
+  eventText,
   money,
   outcomeLabels,
   readable,
@@ -244,7 +244,7 @@ function ActivityPanel({ claim }: Readonly<{ claim: ClaimDetail }>) {
         <ol className="timeline" aria-live="polite">
           {claim.activity.map((event) => (
             <li key={event.event_id}>
-              {eventLabels[event.event_type]}
+              {eventText(event)}
               <time dateTime={event.occurred_at}>
                 {displayTime(event.occurred_at)}
               </time>
