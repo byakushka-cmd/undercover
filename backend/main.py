@@ -9,7 +9,7 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from backend import workflow
+from backend import runs, workflow
 from backend.instructions import INSTRUCTIONS
 from backend.schemas import (
     Activity,
@@ -24,9 +24,14 @@ from backend.schemas import (
     Payment,
     PaymentInput,
     PolicyWording,
+    ReleaseInput,
+    Run,
+    RunInput,
     SignOffInput,
     SignOffResult,
-    ThreadInput,
+    StartInput,
+    SummaryInput,
+    TodosInput,
 )
 from backend.store import ROOT, MissingRecord, Store
 
@@ -97,15 +102,15 @@ async def invalid_decision(
 
 
 @app.post("/api/claims/{claim_id}/start", operation_id="start_claim")
-def start_claim(claim_id: str, body: ThreadInput, store: Database) -> ClaimState:
-    """Assign a waiting claim to an agent thread."""
-    return workflow.start(store, claim_id, body.thread_id)
+def start_claim(claim_id: str, body: StartInput, store: Database) -> ClaimState:
+    """Assign a waiting claim to an agent thread of a running run."""
+    return workflow.start(store, claim_id, body.run_id, body.thread_id)
 
 
 @app.post("/api/claims/{claim_id}/release", operation_id="release_claim")
-def release_claim(claim_id: str, body: ThreadInput, store: Database) -> ClaimState:
-    """Return an unfinished claim to the waiting queue."""
-    return workflow.release(store, claim_id, body.thread_id)
+def release_claim(claim_id: str, body: ReleaseInput, store: Database) -> ClaimState:
+    """Return a failed claim to the queue, or leave it for a handler."""
+    return workflow.release(store, claim_id, body.thread_id, body.reason)
 
 
 @app.post("/api/claims/{claim_id}/decision", operation_id="record_decision")
@@ -150,3 +155,39 @@ def record_claim_activity(
 ) -> Activity:
     """Record an observable step in the active agent run."""
     return workflow.record_activity(store, claim_id, body.thread_id, body.event_type)
+
+
+@app.post("/api/runs", operation_id="start_run", status_code=201)
+def start_run(body: RunInput, store: Database) -> Run:
+    """Open a run of the agent, capped at a number of claims."""
+    return runs.start_run(store, body)
+
+
+@app.get("/api/runs/current", operation_id="get_current_run")
+def get_current_run(store: Database) -> Run:
+    """Read the latest run with its to-do list."""
+    return runs.current_run(store)
+
+
+@app.get("/api/runs/{run_id}", operation_id="get_run")
+def get_run(run_id: str, store: Database) -> Run:
+    """Read a run with its to-do list, claims and missed claims."""
+    return runs.get_run(store, run_id)
+
+
+@app.put("/api/runs/{run_id}/todos", operation_id="write_run_todos")
+def write_run_todos(run_id: str, body: TodosInput, store: Database) -> Run:
+    """Replace the to-do list of a running run."""
+    return runs.write_todos(store, run_id, body.todos)
+
+
+@app.post("/api/runs/{run_id}/finish", operation_id="finish_run")
+def finish_run(run_id: str, body: SummaryInput, store: Database) -> Run:
+    """Finish a run once every claim within its cap is dealt with."""
+    return runs.finish_run(store, run_id, body.summary)
+
+
+@app.post("/api/runs/{run_id}/interrupt", operation_id="interrupt_run")
+def interrupt_run(run_id: str, body: SummaryInput, store: Database) -> Run:
+    """Stop a run that cannot finish and release its claims."""
+    return runs.interrupt_run(store, run_id, body.summary)

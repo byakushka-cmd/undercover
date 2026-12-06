@@ -5,6 +5,7 @@ import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -67,9 +68,33 @@ CREATE TABLE IF NOT EXISTS claims (
     summary TEXT NOT NULL,
     amount_claimed_cents INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'waiting'
-        CHECK (status IN ('waiting', 'in_progress', 'waiting_for_sign_off', 'decided')),
+        CHECK (status IN ('waiting', 'in_progress', 'waiting_for_sign_off',
+                          'decided', 'needs_handler')),
     active_thread_id TEXT,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT REFERENCES runs,
     payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    claim_id TEXT REFERENCES claims,
+    max_claims INTEGER NOT NULL CHECK (max_claims >= 1),
+    status TEXT NOT NULL CHECK (status IN ('running', 'finished', 'interrupted')),
+    summary TEXT,
+    counts TEXT,
+    started_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    deadline_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS run_todos (
+    run_id TEXT NOT NULL REFERENCES runs,
+    position INTEGER NOT NULL,
+    claim_id TEXT REFERENCES claims,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL
+        CHECK (status IN ('pending', 'in_progress', 'completed', 'left_for_handler')),
+    PRIMARY KEY (run_id, position)
 );
 CREATE TABLE IF NOT EXISTS decisions (
     claim_id TEXT PRIMARY KEY REFERENCES claims,
@@ -96,6 +121,9 @@ CREATE TABLE IF NOT EXISTS claim_activity (
     claim_id TEXT NOT NULL REFERENCES claims,
     thread_id TEXT,
     event_type TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    document TEXT,
+    section INTEGER,
     occurred_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS claim_activity_claim ON claim_activity(claim_id);
@@ -118,6 +146,10 @@ FROM sign_offs JOIN handlers USING (handler_id) WHERE sign_offs.claim_id = ?
 
 class MissingRecord(Exception):
     """Identify an unknown claim or related record."""
+
+
+class OutdatedDatabase(Exception):
+    """Identify a database created before the harness."""
 
 
 def row_dict(row: sqlite3.Row | None) -> dict | None:
@@ -148,6 +180,7 @@ class Store:
     def __init__(self, path: Path, data_dir: Path = ROOT / "data") -> None:
         self.path = path
         self.data_dir = data_dir
+        self.now = lambda: datetime.now(UTC)
         company = self._read("company.json")
         self.approval_limit_cents = _cents(company["payout_approval_limit"])
         wording = self._read_text("policy_wording.md")
@@ -180,15 +213,42 @@ class Store:
     def initialize(self) -> None:
         """Create the schema and seed a new database."""
         with self.connect() as connection:
+            columns = connection.execute("PRAGMA table_info(claims)").fetchall()
+            if columns and "failed_attempts" not in {row["name"] for row in columns}:
+                raise OutdatedDatabase(
+                    "Database predates the harness: run `uv run -m backend.reseed`"
+                )
             connection.executescript(SCHEMA)
         with self.connect(write=True) as connection:
-            columns = connection.execute("PRAGMA table_info(claims)").fetchall()
-            if "active_thread_id" not in {column["name"] for column in columns}:
-                connection.execute(
-                    "ALTER TABLE claims ADD COLUMN active_thread_id TEXT"
-                )
             if connection.execute("SELECT 1 FROM claims LIMIT 1").fetchone() is None:
                 self._seed(connection)
+
+    def running_run(self) -> sqlite3.Row | None:
+        """Read the run that is still running, if the database has one."""
+        with self.connect() as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'"
+            ).fetchone():
+                return None
+            return connection.execute(
+                "SELECT * FROM runs WHERE status = 'running'"
+            ).fetchone()
+
+    def reseed(self) -> None:
+        """Drop every table and seed the database again."""
+        with closing(sqlite3.connect(self.path)) as connection:
+            tables = [
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    " AND name NOT LIKE 'sqlite_%'"
+                )
+            ]
+            connection.executescript(
+                "PRAGMA foreign_keys = OFF;"
+                + "".join(f'DROP TABLE IF EXISTS "{name}";' for name in tables)
+            )
+        self.initialize()
 
     def _seed(self, connection: sqlite3.Connection) -> None:
         plans = self._read("plans.json")
@@ -253,7 +313,7 @@ class Store:
         with self.connect() as connection:
             rows = connection.execute(
                 """SELECT claims.claim_id, summary, amount_claimed_cents,
-                              status, outcome
+                              status, outcome, failed_attempts, run_id
                        FROM claims LEFT JOIN decisions USING (claim_id)
                        ORDER BY queue_position"""
             )
@@ -287,6 +347,8 @@ class Store:
                     **json.loads(row["payload"]),
                     "status": row["status"],
                     "outcome": row["outcome"],
+                    "failed_attempts": row["failed_attempts"],
+                    "run_id": row["run_id"],
                     "customer": json.loads(row["customer"]),
                     "policy": policy,
                     "plan": json.loads(row["plan"]),

@@ -4,7 +4,11 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, JsonValue, StringConstraints, model_validator
 
-ClaimStatus = Literal["waiting", "in_progress", "waiting_for_sign_off", "decided"]
+ClaimStatus = Literal[
+    "waiting", "in_progress", "waiting_for_sign_off", "decided", "needs_handler"
+]
+RunStatus = Literal["running", "finished", "interrupted"]
+TodoStatus = Literal["pending", "in_progress", "completed", "left_for_handler"]
 Outcome = Literal["approve", "decline", "refer"]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Cents = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
@@ -14,6 +18,8 @@ EventType = Literal[
     "policy_wording_read",
     "decided",
     "failed",
+    "interrupted",
+    "left_for_handler",
     "signed_off",
     "paid",
 ]
@@ -49,6 +55,9 @@ class Activity(BaseModel):
     event_id: int
     thread_id: str | None
     event_type: EventType
+    detail: str
+    document: str | None
+    section: int | None
     occurred_at: str
 
 
@@ -56,6 +65,8 @@ class ClaimSummary(ClaimState):
     summary: str
     amount_claimed_cents: int
     outcome: Outcome | None
+    failed_attempts: int
+    run_id: str | None
 
 
 class ClaimDetail(ClaimSummary):
@@ -89,6 +100,14 @@ class Handler(BaseModel):
 
 class ThreadInput(BaseModel):
     thread_id: Text
+
+
+class StartInput(ThreadInput):
+    run_id: Text
+
+
+class ReleaseInput(ThreadInput):
+    reason: Text
 
 
 class DecisionInput(ThreadInput):
@@ -129,3 +148,55 @@ class Instructions(BaseModel):
 
 class ActivityInput(ThreadInput):
     event_type: Literal["claim_read", "policy_wording_read"]
+
+
+class RunInput(BaseModel):
+    run_id: Text
+    max_claims: Annotated[int, Field(strict=True, ge=1)]
+    claim_id: Text | None
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> "RunInput":
+        """Limit a run scoped to one claim to that claim."""
+        if self.claim_id is not None and self.max_claims != 1:
+            raise ValueError("A run scoped to one claim has max_claims 1")
+        return self
+
+
+class Todo(BaseModel):
+    claim_id: str | None
+    content: Text
+    status: TodoStatus
+
+
+class TodosInput(BaseModel):
+    todos: list[Todo]
+
+
+class SummaryInput(BaseModel):
+    summary: Text
+
+
+class RunCounts(BaseModel):
+    worked: int
+    decided: int
+    waiting_for_sign_off: int
+    approved_unpaid: int
+    left_for_handler: int
+    not_reached: list[str]
+
+
+class Run(BaseModel):
+    run_id: str
+    claim_id: str | None
+    max_claims: int
+    status: RunStatus
+    summary: str | None
+    counts: RunCounts | None
+    started_at: str
+    last_seen_at: str
+    deadline_at: str
+    finished_at: str | None
+    todos: list[Todo]
+    claim_ids: list[str]
+    missed: list[str]

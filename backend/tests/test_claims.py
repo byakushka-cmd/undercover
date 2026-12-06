@@ -7,13 +7,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
-from backend.store import ROOT, SEED_FILES, Store
+from backend.store import ROOT, SEED_FILES, OutdatedDatabase, Store
+
+RUN = {"run_id": "run-1", "max_claims": 25, "claim_id": None}
 
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     monkeypatch.setenv("UNDERCOVER_DB", str(tmp_path / "pilot.sqlite3"))
     with TestClient(app) as client:
+        assert client.post("/api/runs", json=RUN).status_code == 201
         yield client
 
 
@@ -104,6 +107,8 @@ def test_failed_import_rolls_back_and_seed_reads_are_allowlisted(tmp_path, monke
 
 CLAIM = "/api/claims/CLM-1001"
 THREAD = {"thread_id": "first-run"}
+START = {**THREAD, "run_id": "run-1"}
+RELEASE = {**THREAD, "reason": "Test failure"}
 DECISION = {
     **THREAD,
     "outcome": "approve",
@@ -117,22 +122,24 @@ DECISION = {
 
 
 def test_thread_ownership_and_release(client):
-    assert client.post(f"{CLAIM}/start", json=THREAD).json()["status"] == "in_progress"
-    assert client.post(f"{CLAIM}/start", json=THREAD).status_code == 200
+    assert client.post(f"{CLAIM}/start", json=START).json()["status"] == "in_progress"
+    assert client.post(f"{CLAIM}/start", json=START).status_code == 200
     other = {"thread_id": "other"}
-    assert client.post(f"{CLAIM}/start", json=other).status_code == 409
-    assert client.post(f"{CLAIM}/release", json=other).status_code == 409
+    other_start = {**other, "run_id": "run-1"}
+    other_release = {**other, "reason": "Test failure"}
+    assert client.post(f"{CLAIM}/start", json=other_start).status_code == 409
+    assert client.post(f"{CLAIM}/release", json=other_release).status_code == 409
     assert (
         client.post(f"{CLAIM}/decision", json={**DECISION, **other}).status_code == 409
     )
-    assert client.post(f"{CLAIM}/release", json=THREAD).json()["status"] == "waiting"
+    assert client.post(f"{CLAIM}/release", json=RELEASE).json()["status"] == "waiting"
     detail = client.get(CLAIM).json()
     assert [event["event_type"] for event in detail["activity"]] == [
         "started",
         "failed",
     ]
-    assert client.post(f"{CLAIM}/start", json=other).status_code == 200
-    assert client.post(f"{CLAIM}/release", json=THREAD).status_code == 409
+    assert client.post(f"{CLAIM}/start", json=other_start).status_code == 200
+    assert client.post(f"{CLAIM}/release", json=RELEASE).status_code == 409
 
 
 @pytest.mark.parametrize(
@@ -150,7 +157,7 @@ def test_thread_ownership_and_release(client):
     ],
 )
 def test_invalid_decision_inputs(client, patch):
-    assert client.post(f"{CLAIM}/start", json=THREAD).status_code == 200
+    assert client.post(f"{CLAIM}/start", json=START).status_code == 200
     assert (
         client.post(f"{CLAIM}/decision", json={**DECISION, **patch}).status_code == 422
     )
@@ -159,7 +166,7 @@ def test_invalid_decision_inputs(client, patch):
 
 @pytest.mark.parametrize("amount", [99999, 100000, 100001])
 def test_payment_boundary(client, amount):
-    assert client.post(f"{CLAIM}/start", json=THREAD).status_code == 200
+    assert client.post(f"{CLAIM}/start", json=START).status_code == 200
     decision = client.post(
         f"{CLAIM}/decision", json={**DECISION, "payout_cents": amount}
     )
@@ -220,7 +227,7 @@ def test_payment_boundary(client, amount):
 @pytest.mark.parametrize("outcome", ["decline", "refer"])
 def test_payment_requires_approval(client, outcome):
     assert client.post(f"{CLAIM}/payment", json={"amount_cents": 1}).status_code == 409
-    assert client.post(f"{CLAIM}/start", json=THREAD).status_code == 200
+    assert client.post(f"{CLAIM}/start", json=START).status_code == 200
     decision = client.post(
         f"{CLAIM}/decision", json={**DECISION, "outcome": outcome, "payout_cents": 0}
     )
@@ -238,7 +245,7 @@ def test_handlers_and_operation_contract(client):
     ]
     assert client.post(f"{CLAIM}/payment", json={}).status_code == 422
     assert client.post(f"{CLAIM}/start", json={}).status_code == 422
-    assert client.post("/api/claims/missing/start", json=THREAD).status_code == 404
+    assert client.post("/api/claims/missing/start", json=START).status_code == 404
     contract = client.get("/openapi.json").json()
     operations = [
         operation for path in contract["paths"].values() for operation in path.values()
@@ -260,16 +267,12 @@ def test_handlers_and_operation_contract(client):
             assert set(model["required"]) == set(model["properties"])
 
 
-def test_migrates_existing_phase_one_database(tmp_path):
+def test_pilot_database_is_refused_until_reseeded(tmp_path):
     store = Store(tmp_path / "old.sqlite3")
     store.initialize()
     with store.connect(write=True) as connection:
-        connection.execute("ALTER TABLE claims DROP COLUMN active_thread_id")
-    store.initialize()
-    with store.connect() as connection:
-        assert (
-            connection.execute(
-                "SELECT active_thread_id FROM claims WHERE claim_id = 'CLM-1001'"
-            ).fetchone()[0]
-            is None
-        )
+        connection.execute("ALTER TABLE claims DROP COLUMN failed_attempts")
+    with pytest.raises(OutdatedDatabase, match=r"uv run -m backend\.reseed"):
+        store.initialize()
+    store.reseed()
+    assert len(store.list_claims()) == 25

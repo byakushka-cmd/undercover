@@ -127,11 +127,9 @@ test("completed rows show the decision and instructions remain read-only", async
   page,
   pilot,
 }) => {
-  await Promise.all([
-    pilot.run("CLM-1002"),
-    pilot.run("CLM-1013"),
-    pilot.run("CLM-1015"),
-  ]);
+  for (const claimId of ["CLM-1002", "CLM-1013", "CLM-1015"]) {
+    await pilot.run(claimId);
+  }
   await page.goto("/#/claims");
   await expect(
     page.getByRole("row", { name: /CLM-1013/ }).getByText("Referred"),

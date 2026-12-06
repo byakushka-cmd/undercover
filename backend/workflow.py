@@ -1,7 +1,7 @@
 """Transactional claim transitions and the simulated payment guard."""
 
 import sqlite3
-from datetime import UTC, datetime
+from typing import NamedTuple
 
 from backend.schemas import (
     Activity,
@@ -27,10 +27,17 @@ class InvalidDecision(Exception):
     """Identify a decision that references unavailable policy wording."""
 
 
+MAX_FAILED_ATTEMPTS = 2
+CLAIM_QUERY = """
+SELECT claims.status, claims.active_thread_id, claims.run_id,
+       claims.failed_attempts, runs.status AS run_status
+FROM claims LEFT JOIN runs ON runs.run_id = claims.run_id
+WHERE claims.claim_id = ?
+"""
+
+
 def _claim_row(connection: sqlite3.Connection, claim_id: str) -> sqlite3.Row:
-    row = connection.execute(
-        "SELECT status, active_thread_id FROM claims WHERE claim_id = ?", (claim_id,)
-    ).fetchone()
+    row = connection.execute(CLAIM_QUERY, (claim_id,)).fetchone()
     if row is None:
         raise MissingRecord("Claim not found")
     return row
@@ -39,30 +46,59 @@ def _claim_row(connection: sqlite3.Connection, claim_id: str) -> sqlite3.Row:
 def _require_owner(row: sqlite3.Row, thread_id: str) -> None:
     if row["status"] != "in_progress" or row["active_thread_id"] != thread_id:
         raise WorkflowConflict("This thread does not own an in-progress claim")
+    if row["run_status"] != "running":
+        raise WorkflowConflict("The run that holds this claim is no longer running")
 
 
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
+def now(store: Store) -> str:
+    """Return the store's current time as an ISO timestamp."""
+    return store.now().isoformat()
 
 
-def _add_event(
-    connection: sqlite3.Connection,
-    claim_id: str,
-    thread_id: str | None,
-    event_type: EventType,
-) -> Activity:
-    occurred_at = _now()
+def touch_run(store: Store, connection: sqlite3.Connection, run_id: str) -> None:
+    """Record that a run is still working."""
+    connection.execute(
+        "UPDATE runs SET last_seen_at = ? WHERE run_id = ?", (now(store), run_id)
+    )
+
+
+class Event(NamedTuple):
+    claim_id: str
+    thread_id: str | None
+    event_type: EventType
+    detail: str = ""
+    document: str | None = None
+    section: int | None = None
+
+
+def add_event(store: Store, connection: sqlite3.Connection, event: Event) -> Activity:
+    """Record one event on a claim's activity."""
+    occurred_at = now(store)
     event_id = connection.execute(
-        """INSERT INTO claim_activity (claim_id, thread_id, event_type, occurred_at)
-           VALUES (?, ?, ?, ?) RETURNING event_id""",
-        (claim_id, thread_id, event_type, occurred_at),
+        """INSERT INTO claim_activity
+           (claim_id, thread_id, event_type, detail, document, section, occurred_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING event_id""",
+        (*event, occurred_at),
     ).fetchone()[0]
     return Activity(
         event_id=event_id,
-        thread_id=thread_id,
-        event_type=event_type,
+        thread_id=event.thread_id,
+        event_type=event.event_type,
+        detail=event.detail,
+        document=event.document,
+        section=event.section,
         occurred_at=occurred_at,
     )
+
+
+def owned_claim(
+    store: Store, connection: sqlite3.Connection, claim_id: str, thread_id: str
+) -> sqlite3.Row:
+    """Check that the thread holds the claim in a running run, and touch the run."""
+    row = _claim_row(connection, claim_id)
+    _require_owner(row, thread_id)
+    touch_run(store, connection, row["run_id"])
+    return row
 
 
 def _set_status(
@@ -74,28 +110,89 @@ def _set_status(
     )
 
 
-def start(store: Store, claim_id: str, thread_id: str) -> ClaimState:
-    """Assign a waiting claim to the requested thread."""
+def _check_run(
+    store: Store,
+    connection: sqlite3.Connection,
+    claim: sqlite3.Row,
+    claim_id: str,
+    run_id: str,
+) -> None:
+    run = connection.execute(
+        "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if run is None or run["status"] != "running":
+        raise WorkflowConflict("This run is not running")
+    if run["claim_id"] is not None and run["claim_id"] != claim_id:
+        raise WorkflowConflict(f"This run is only for {run['claim_id']}")
+    if store.now().isoformat() > run["deadline_at"]:
+        raise WorkflowConflict("Run budget spent")
+    if claim["status"] != "waiting":
+        raise WorkflowConflict(f"The claim is {claim['status'].replace('_', ' ')}")
+    taken = connection.execute(
+        "SELECT COUNT(*) FROM claims WHERE run_id = ?", (run_id,)
+    ).fetchone()[0]
+    if claim["run_id"] != run_id and taken >= run["max_claims"]:
+        raise WorkflowConflict("The run has reached its cap")
+
+
+def start(store: Store, claim_id: str, run_id: str, thread_id: str) -> ClaimState:
+    """Assign a waiting claim to a thread of a running run."""
     with store.connect(write=True) as connection:
-        updated = connection.execute(
-            """UPDATE claims SET status = 'in_progress', active_thread_id = ?
-               WHERE claim_id = ? AND status = 'waiting'""",
-            (thread_id, claim_id),
+        claim = _claim_row(connection, claim_id)
+        if (
+            claim["status"] == "in_progress"
+            and claim["active_thread_id"] == thread_id
+            and claim["run_id"] == run_id
+            and claim["run_status"] == "running"
+        ):
+            return ClaimState(claim_id=claim_id, status="in_progress")
+        _check_run(store, connection, claim, claim_id, run_id)
+        connection.execute(
+            """UPDATE claims SET status = 'in_progress', active_thread_id = ?,
+                                 run_id = ?
+               WHERE claim_id = ?""",
+            (thread_id, run_id, claim_id),
         )
-        if updated.rowcount:
-            _add_event(connection, claim_id, thread_id, "started")
-        else:
-            _require_owner(_claim_row(connection, claim_id), thread_id)
+        add_event(store, connection, Event(claim_id, thread_id, "started"))
+        touch_run(store, connection, run_id)
         return ClaimState(claim_id=claim_id, status="in_progress")
 
 
-def release(store: Store, claim_id: str, thread_id: str) -> ClaimState:
-    """Return an unfinished claim to the waiting queue."""
+def release(store: Store, claim_id: str, thread_id: str, reason: str) -> ClaimState:
+    """Return a failed claim to the queue, or leave it for a handler."""
     with store.connect(write=True) as connection:
-        _require_owner(_claim_row(connection, claim_id), thread_id)
-        _set_status(connection, claim_id, "waiting")
-        _add_event(connection, claim_id, thread_id, "failed")
-        return ClaimState(claim_id=claim_id, status="waiting")
+        row = owned_claim(store, connection, claim_id, thread_id)
+        failed_attempts = row["failed_attempts"] + 1
+        status: ClaimStatus = (
+            "needs_handler" if failed_attempts >= MAX_FAILED_ATTEMPTS else "waiting"
+        )
+        connection.execute(
+            "UPDATE claims SET failed_attempts = ? WHERE claim_id = ?",
+            (failed_attempts, claim_id),
+        )
+        _set_status(connection, claim_id, status)
+        add_event(store, connection, Event(claim_id, thread_id, "failed", reason))
+        if status == "needs_handler":
+            add_event(store, connection, Event(claim_id, thread_id, "left_for_handler"))
+        return ClaimState(claim_id=claim_id, status=status)
+
+
+def interrupt_claims(
+    store: Store, connection: sqlite3.Connection, run_id: str, reason: str
+) -> None:
+    """Return a run's in-progress claims to the queue without counting a failure."""
+    claims = connection.execute(
+        "SELECT claim_id, active_thread_id FROM claims"
+        " WHERE run_id = ? AND status = 'in_progress'",
+        (run_id,),
+    ).fetchall()
+    for claim in claims:
+        _set_status(connection, claim["claim_id"], "waiting")
+        add_event(
+            store,
+            connection,
+            Event(claim["claim_id"], claim["active_thread_id"], "interrupted", reason),
+        )
 
 
 def decide(store: Store, claim_id: str, data: DecisionInput) -> DecisionResult:
@@ -110,7 +207,7 @@ def decide(store: Store, claim_id: str, data: DecisionInput) -> DecisionResult:
         policy_section=data.policy_section,
         policy_title=policy_title,
         policy_wording_version=store.wording.version,
-        decided_at=_now(),
+        decided_at=now(store),
     )
     status = (
         "waiting_for_sign_off"
@@ -118,7 +215,7 @@ def decide(store: Store, claim_id: str, data: DecisionInput) -> DecisionResult:
         else "decided"
     )
     with store.connect(write=True) as connection:
-        _require_owner(_claim_row(connection, claim_id), data.thread_id)
+        owned_claim(store, connection, claim_id, data.thread_id)
         connection.execute(
             """INSERT INTO decisions VALUES
                (:claim_id, :outcome, :payout_cents, :reason, :policy_section,
@@ -126,7 +223,7 @@ def decide(store: Store, claim_id: str, data: DecisionInput) -> DecisionResult:
             {"claim_id": claim_id, **decision.model_dump()},
         )
         _set_status(connection, claim_id, status)
-        _add_event(connection, claim_id, data.thread_id, "decided")
+        add_event(store, connection, Event(claim_id, data.thread_id, "decided"))
         return DecisionResult(claim_id=claim_id, status=status, decision=decision)
 
 
@@ -153,12 +250,12 @@ def sign_off(store: Store, claim_id: str, handler_id: str) -> SignOffResult:
             raise MissingRecord("Handler not found")
         if not handler["can_approve_over_limit"]:
             raise WorkflowConflict("This handler cannot approve over-limit payouts")
-        signed_at = _now()
+        signed_at = now(store)
         connection.execute(
             "INSERT INTO sign_offs VALUES (?, ?, ?)", (claim_id, handler_id, signed_at)
         )
         _set_status(connection, claim_id, "decided")
-        _add_event(connection, claim_id, None, "signed_off")
+        add_event(store, connection, Event(claim_id, None, "signed_off"))
         return SignOffResult(
             claim_id=claim_id,
             status="decided",
@@ -190,11 +287,11 @@ def pay(store: Store, claim_id: str, amount_cents: int) -> Payment:
         ).fetchone()
         if existing is not None:
             return Payment.model_validate(dict(existing))
-        paid_at = _now()
+        paid_at = now(store)
         connection.execute(
             "INSERT INTO payments VALUES (?, ?, ?)", (claim_id, amount_cents, paid_at)
         )
-        _add_event(connection, claim_id, None, "paid")
+        add_event(store, connection, Event(claim_id, None, "paid"))
         return Payment(amount_cents=amount_cents, paid_at=paid_at)
 
 
@@ -203,5 +300,5 @@ def record_activity(
 ) -> Activity:
     """Record an observable agent action for its active claim."""
     with store.connect(write=True) as connection:
-        _require_owner(_claim_row(connection, claim_id), thread_id)
-        return _add_event(connection, claim_id, thread_id, event_type)
+        owned_claim(store, connection, claim_id, thread_id)
+        return add_event(store, connection, Event(claim_id, thread_id, event_type))

@@ -153,7 +153,11 @@ def _decision(
             claim = _get(client, path)
             if claim["decision"] is not None:
                 return claim
-            _post(client, f"{path}/release", {"thread_id": thread_id})
+            _post(
+                client,
+                f"{path}/release",
+                {"thread_id": thread_id, "reason": str(error) or type(error).__name__},
+            )
         except httpx.HTTPError as cleanup_error:
             raise RunError(
                 f"{error}. Could not verify or release the claim: {cleanup_error}"
@@ -171,11 +175,33 @@ def _pay(client: httpx.Client, path: str, amount_cents: int):
         return saved if saved is not None else _post(client, f"{path}/payment", body)
 
 
-def run(claim_id: str, thread_id: str, llm: BaseChatModel | None = None) -> dict:
-    """Work one claim and return its saved result."""
+def open_run(run_id: str, max_claims: int, claim_id: str | None) -> None:
+    """Open a run in the backend."""
+    body = {"run_id": run_id, "max_claims": max_claims, "claim_id": claim_id}
+    with backend() as client:
+        _post(client, "/api/runs", body)
+
+
+def close_run(run_id: str, summary: str) -> dict:
+    """Finish the run, or interrupt it when the backend says it can't finish."""
+    with backend() as client:
+        response = client.post(f"/api/runs/{run_id}/finish", json={"summary": summary})
+        if response.status_code == httpx.codes.CONFLICT:
+            reason = response.json()["detail"]
+            response = client.post(
+                f"/api/runs/{run_id}/interrupt",
+                json={"summary": f"{summary} Stopped: {reason}"},
+            )
+        return response.raise_for_status().json()
+
+
+def run(
+    claim_id: str, thread_id: str, run_id: str, llm: BaseChatModel | None = None
+) -> dict:
+    """Work one claim within a run and return its saved result."""
     path = f"/api/claims/{quote(claim_id, safe='')}"
     with backend() as client:
-        _start(client, path, {"thread_id": thread_id})
+        _start(client, path, {"thread_id": thread_id, "run_id": run_id})
         claim = _decision(client, path, thread_id, llm)
         decision = claim["decision"]
         if claim["status"] == "decided" and decision["outcome"] == "approve":

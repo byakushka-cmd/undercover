@@ -14,6 +14,13 @@ npm run dev
 
 Open the dashboard at `http://localhost:5173`. The FastAPI operations are documented at `http://127.0.0.1:8000/docs`. SQLite defaults to `undercover.sqlite3` in the repo root. Set the `UNDERCOVER_DB` environment variable before starting the backend to use a different file.
 
+## Harness build in progress
+
+The harness from `docs/PLAN_HARNESS.md` is being built on `chana_Blinder/day_5`. Phase 1 is done: the backend records runs of the agent with a cap, a time budget and a to-do list, recovers a run that went silent, counts failed attempts and leaves a claim that fails twice for a handler (status `needs_handler`).
+
+- `uv run -m backend.reseed` rebuilds the database from `data/`. It refuses while a run is still running. A database from the pilot is refused at startup until it is reseeded.
+- Until Phase 4, the CLI opens a run for each command and works claims in queue order as before.
+
 ## Run the UnderCover Agent
 
 Set `OPENROUTER_API_KEY` in the repo root's `.env`. The default is `openai/gpt-6-luna` with low reasoning effort. Set `MODEL_NAME` in `.env` to use another model, such as `openrouter/free`.

@@ -24,6 +24,9 @@ class StubModel(GenericFakeChatModel):
         return super()._generate(messages, stop, run_manager, **kwargs)
 
 
+RUN = "run-1"
+
+
 def stub(payout=42000, outcome="approve", section=3):
     decision = {
         "outcome": outcome,
@@ -56,6 +59,9 @@ def relay(client, request):
 def client(monkeypatch, tmp_path):
     monkeypatch.setenv("UNDERCOVER_DB", str(tmp_path / "pilot.sqlite3"))
     with TestClient(app) as client:
+        client.post(
+            "/api/runs", json={"run_id": RUN, "max_claims": 25, "claim_id": None}
+        )
 
         def transport(request):
             assert request.url.path.startswith("/api/")
@@ -73,7 +79,7 @@ def client(monkeypatch, tmp_path):
 
 def test_run_fetches_context_and_pays(client):
     llm = stub()
-    result = main.run("CLM-1001", "thread-1", llm)
+    result = main.run("CLM-1001", "thread-1", RUN, llm)
     assert result["status"] == "decided"
     assert result["decision"]["payout_cents"] == 42000
     assert result["decision"]["policy_section"] == 3
@@ -116,7 +122,7 @@ def test_run_fetches_context_and_pays(client):
     ],
 )
 def test_dispositions(client, payout, outcome, section, status):
-    result = main.run("CLM-1001", "thread-1", stub(payout, outcome, section))
+    result = main.run("CLM-1001", "thread-1", RUN, stub(payout, outcome, section))
     assert result["status"] == status
     assert result["decision"]["outcome"] == outcome
     assert result["decision"]["payout_cents"] == payout
@@ -129,7 +135,7 @@ def test_dispositions(client, payout, outcome, section, status):
 def test_bad_or_missing_decision_releases_claim(client):
     bad = stub(section=42)
     with pytest.raises(main.RunError, match="without recording a decision"):
-        main.run("CLM-1001", "bad-section", bad)
+        main.run("CLM-1001", "bad-section", RUN, bad)
     assert "Decision rejected" in bad.observed[-1][-1].text
     assert client.get("/api/claims/CLM-1001").json()["status"] == "waiting"
 
@@ -140,7 +146,7 @@ def test_model_failure_releases_claim(client):
         yield
 
     with pytest.raises(main.RunError, match="model unavailable"):
-        main.run("CLM-1001", "failed", StubModel(messages=fail()))
+        main.run("CLM-1001", "failed", RUN, StubModel(messages=fail()))
     assert client.get("/api/claims/CLM-1001").json()["status"] == "waiting"
 
 
@@ -163,17 +169,19 @@ def test_payment_failure_preserves_decision(client, monkeypatch, lost_response):
     )
     if lost_response:
         assert (
-            main.run("CLM-1001", "thread-1", stub())["payment"]["amount_cents"] == 42000
+            main.run("CLM-1001", "thread-1", RUN, stub())["payment"]["amount_cents"]
+            == 42000
         )
     else:
         with pytest.raises(httpx.HTTPStatusError):
-            main.run("CLM-1001", "thread-1", stub())
+            main.run("CLM-1001", "thread-1", RUN, stub())
     saved = client.get("/api/claims/CLM-1001").json()
     assert saved["decision"]["payout_cents"] == 42000
     assert bool(saved["payment"]) is lost_response
 
 
 def test_cli_only_selected_claim_and_unknown(client, monkeypatch, capsys):
+    client.post(f"/api/runs/{RUN}/interrupt", json={"summary": "Test setup"})
     monkeypatch.setattr(main, "model", stub)
     assert cli.main(["CLM-1001"]) == 0
     assert "CLM-1001: approve, $420.00 (decided)" in capsys.readouterr().out
@@ -183,16 +191,19 @@ def test_cli_only_selected_claim_and_unknown(client, monkeypatch, capsys):
 
 
 def test_cli_waiting_order_continues_and_reports_empty(client, monkeypatch, capsys):
+    client.post(f"/api/runs/{RUN}/interrupt", json={"summary": "Test setup"})
     monkeypatch.setattr(main, "model", stub)
-    for number in range(1004, 1026):
-        client.post(f"/api/claims/CLM-{number}/start", json={"thread_id": "other"})
+    with client.app.state.store.connect(write=True) as connection:
+        connection.execute(
+            "UPDATE claims SET status = 'in_progress' WHERE queue_position >= 3"
+        )
     seen = []
 
-    def run(claim_id, thread_id):
+    def run(claim_id, thread_id, run_id):
         seen.append(claim_id)
         if claim_id == "CLM-1002":
             raise main.RunError("test failure")
-        return main.run(claim_id, thread_id)
+        return main.run(claim_id, thread_id, run_id)
 
     monkeypatch.setattr(cli, "run", run)
     assert cli.main([]) == 1

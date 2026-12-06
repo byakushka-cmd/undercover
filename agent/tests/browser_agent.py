@@ -9,7 +9,7 @@ from uuid import uuid4
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
-from agent.main import run
+from agent.main import close_run, open_run, run
 
 CASES = {
     "CLM-1001": (
@@ -110,7 +110,10 @@ def main() -> None:
     parser.add_argument("--gate", type=Path)
     args = parser.parse_args()
     model = BrowserModel(messages=replies(args.claim_id, args.gate))
-    run(args.claim_id, str(uuid4()), model)
+    run_id = str(uuid4())
+    open_run(run_id, 1, args.claim_id)
+    run(args.claim_id, str(uuid4()), run_id, model)
+    close_run(run_id, "Worked one claim.")
 
 
 if __name__ == "__main__":

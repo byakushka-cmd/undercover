@@ -157,32 +157,32 @@ Make the backend the source of truth for runs, so the cap, ownership, recovery a
 
 ### Success criteria
 
-- [ ] `uv run pytest -q` passes. Every pilot test in the regression table passes with only the changes that table allows.
-- [ ] **Failures:**
+- [x] `uv run pytest -q` passes. Every pilot test in the regression table passes with only the changes that table allows.
+- [x] **Failures:**
   - A first release, with reason "timeout", returns the claim to **Waiting** with `failed_attempts` 1 and a `failed` event whose detail is "timeout".
   - A second release moves it to `needs_handler`. A further `start` returns `409`.
-- [ ] **Run inputs:** `start_run` with `max_claims` 0 or -1, or with a field missing, returns `422`. Repeating a `run_id` returns `409`.
-- [ ] **Cap:**
+- [x] **Run inputs:** `start_run` with `max_claims` 0 or -1, or with a field missing, returns `422`. Repeating a `run_id` returns `409`.
+- [x] **Cap:**
   - With `max_claims` 2, the third distinct `start_claim` returns `409`.
   - Restarting a released claim of the same run succeeds.
   - A cap of 30 lets every waiting claim start.
-- [ ] **Ownership:** after `interrupt_run`, the old thread's `start`, decision and release each return `409`, and the claim it held is **Waiting** with `failed_attempts` unchanged. `start_claim` on an unknown run, a `finished` run or an `interrupted` run returns `409`.
-- [ ] **One run at a time and recovery:**
+- [x] **Ownership:** after `interrupt_run`, the old thread's `start`, decision and release each return `409`, and the claim it held is **Waiting** with `failed_attempts` unchanged. `start_claim` on an unknown run, a `finished` run or an `interrupted` run returns `409`.
+- [x] **One run at a time and recovery:**
   - A second `start_run` while run A is running and recent returns `409`.
   - With the clock moved forward 16 minutes, it succeeds. A is now `interrupted`, its claim is **Waiting** with `failed_attempts` unchanged, and a claim waiting for sign-off is untouched.
-- [ ] **Deadline:** with the clock past `deadline_at`, `start_claim` returns `409` "run budget spent", for a new claim and for a retry. `finish_run` still returns `409` while claims are missed. `interrupt_run` then stores the summary and counts, and the run reads `interrupted`.
-- [ ] **A run scoped to one claim:**
+- [x] **Deadline:** with the clock past `deadline_at`, `start_claim` returns `409` "run budget spent", for a new claim and for a retry. `finish_run` still returns `409` while claims are missed. `interrupt_run` then stores the summary and counts, and the run reads `interrupted`.
+- [x] **A run scoped to one claim:**
   - `start_run` with an unknown `claim_id` returns `404`. With a `claim_id` and `max_claims` 2, it returns `422`.
   - `start_claim` on any other claim returns `409`.
   - `missed` holds only the named claim, and only while it is **Waiting**. A scoped run whose claim is already decided finishes, with nothing worked.
-- [ ] **Missed claims and finishing:**
+- [x] **Missed claims and finishing:**
   - `finish_run` returns `409` while the run has taken fewer claims than its cap and another claim is **Waiting**.
   - It returns `409` while a claim of the run is **In progress** or waiting again.
   - A second finish returns `409`.
   - A finish that succeeds stores counts that match `GET /api/claims` for the run's claims.
-- [ ] **Transactions:** a test that makes the event insert fail during `release` leaves the claim's status and `failed_attempts` unchanged.
-- [ ] **Reseed:** `uv run -m backend.reseed` refuses, and exits `1`, while a run is recent. Once the run is stale or finished, it restores 25 waiting claims with no runs, decisions or payments. A database with the pilot's schema is refused at startup with the reseed message.
-- [ ] `/openapi.json` lists every new or changed operation with its ID and required inputs.
+- [x] **Transactions:** a test that makes the event insert fail during `release` leaves the claim's status and `failed_attempts` unchanged.
+- [x] **Reseed:** `uv run -m backend.reseed` refuses, and exits `1`, while a run is recent. Once the run is stale or finished, it restores 25 waiting claims with no runs, decisions or payments. A database with the pilot's schema is refused at startup with the reseed message.
+- [x] `/openapi.json` lists every new or changed operation with its ID and required inputs.
 
 ## Phase 2 — Documents, recorded reads and instructions
 
