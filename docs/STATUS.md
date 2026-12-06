@@ -51,4 +51,4 @@ The pilot verification passed on macOS with 34 Python tests, 15 Vitest tests and
 
 The harness verification passed on macOS with 100 Python tests, 21 Vitest tests and 6 Playwright tests. Coverage was 98% for Python and 97.45% for TypeScript statements. A live run, `uv run -m agent --max 5` on the default model after a reseed, decided five claims with no help: four paid and one waiting for sign-off, with the cited wording section read for each. The Playwright MCP walkthrough watched its to-do list tick off.
 
-The integrity fixes after the code-quality audits passed with 127 Python tests, 23 Vitest tests and 6 Playwright tests. Coverage was 98% for Python and 98.08% for TypeScript statements. They were not rerun live.
+The integrity fixes after the code-quality audits passed with 127 Python tests, 23 Vitest tests and 6 Playwright tests. Coverage was 98% for Python and 98.08% for TypeScript statements. A live run after them, `uv run -m agent --max 5` on the default model after a reseed, finished in about 90 seconds with exit 0: four claims paid and one waiting for sign-off, no failures, each claim ticked off on the to-do list and each cited wording section read.
