@@ -53,3 +53,7 @@ When the last phase is done, run `npm run check` and report the results.
 
 - Verify that visual customization preserves all
   required functionality, controls and workflows.
+
+## Reviews
+
+- Review and remediate as `docs/HUMAN_REVIEW.md` describes, and update it after each cycle with the lessons you validated.
