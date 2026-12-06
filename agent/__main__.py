@@ -54,6 +54,15 @@ def work_one(claim_id: str, run_id: str) -> tuple[list[Outcome], dict]:
         return outcomes, api.close_run(client, run_id, summary)
 
 
+def stop(run_id: str, summary: str) -> None:
+    """Interrupt the run; if the backend can't be reached, say so and carry on."""
+    try:
+        with api.backend() as client:
+            api.interrupt_run(client, run_id, summary)
+    except httpx.HTTPError as error:
+        print(f"Could not interrupt the run {run_id}: {error}", file=sys.stderr)
+
+
 def print_run(run: dict) -> None:
     """Print how the run ended, with the backend's counts."""
     counts = run["counts"]
@@ -97,8 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except httpx.HTTPError as error:
         print(f"Could not reach the backend: {error}", file=sys.stderr)
-        with api.backend() as client:
-            api.interrupt_run(client, run_id, "The run could not be opened cleanly.")
+        stop(run_id, "The run could not be opened cleanly.")
         return 1
     if max_claims is None:
         print("No waiting claims.")
@@ -118,13 +126,7 @@ def main(argv: list[str] | None = None) -> int:
             run = run_queue(max_claims, run_id, report=report)
             clean = not any(outcome.kind in PROBLEMS for outcome in outcomes)
     except BaseException:
-        try:
-            with api.backend() as client:
-                api.interrupt_run(
-                    client, run_id, "Interrupted before the run could finish."
-                )
-        except httpx.HTTPError as error:
-            print(f"Could not interrupt the run {run_id}: {error}", file=sys.stderr)
+        stop(run_id, "Interrupted before the run could finish.")
         raise
     print_run(run)
     problems = run["status"] != "finished" or run["counts"]["left_for_handler"]

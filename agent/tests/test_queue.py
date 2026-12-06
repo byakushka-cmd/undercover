@@ -759,3 +759,20 @@ def test_a_refusal_without_a_json_body_is_an_http_error():
         pytest.raises(httpx.HTTPStatusError),
     ):
         api.get(proxy, "/api/runs/x")
+
+
+def test_a_backend_that_is_down_is_reported_without_a_traceback(
+    client, monkeypatch, capsys
+):
+    def down(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    monkeypatch.setattr(
+        api,
+        "backend",
+        lambda: httpx.Client(
+            base_url="http://testserver", transport=httpx.MockTransport(down)
+        ),
+    )
+    assert cli.main(["--max", "1"]) == 1
+    assert "Could not reach the backend" in capsys.readouterr().err

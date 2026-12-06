@@ -313,3 +313,26 @@ def test_customer_history_includes_earlier_claims_in_the_queue(client):
             "amount_paid_cents": 0,
         }
     ]
+
+
+def test_customer_history_shows_an_earlier_queue_claim_decided_and_paid(client):
+    thread = {"thread_id": "t"}
+    path = "/api/claims/CLM-1005"
+    client.post(f"{path}/start", json={**thread, "run_id": RUN["run_id"]})
+    client.post(f"{path}/read", json=thread)
+    client.post(
+        f"{path}/sections", json={**thread, "document": "policy_wording", "number": 3}
+    )
+    decision = {
+        **thread,
+        "outcome": "approve",
+        "payout_cents": 30000,
+        "reason_sentences": ["Covered.", "Documented."],
+        "policy_section": 3,
+    }
+    assert client.post(f"{path}/decision", json=decision).is_success
+    assert client.post(f"{path}/payment", json={"amount_cents": 30000}).is_success
+    history = client.get("/api/claims/CLM-1006").json()["customer"]["previous_claims"]
+    assert [(item["outcome"], item["amount_paid_cents"]) for item in history] == [
+        ("approved", 30000)
+    ]

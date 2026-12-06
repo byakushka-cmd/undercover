@@ -63,7 +63,7 @@ For each call that crosses a process boundary, ask what happens when it fails *i
 - **Recover before you count:** a number derived from state that recovery changes must be computed after recovery. The implicit queue cap once counted waiting claims before a stale run released its claim, so one claim was left out.
 - **Run that won't close:** a run that can't finish is interrupted with an accurate summary, and finishing is never bypassed. Opening a run whose response was lost must not leave it running for 15 minutes.
 - **Retries:** count only the attempt's own failures. A run that ended, or a setup error, is not a claim failure. Check that limits allow the retries the process promises: the queue call limit once ran out before every claim could be retried once.
-- **Deadlines:** check them before work starts, not only between steps. The queue agent stops at its next model call once the budget is spent, not at its call limit.
+- **Deadlines:** check them before work starts, not only between steps. The queue agent stops at its next model call once the budget is spent with claims still missed, not at its call limit; with nothing missed it may still tick off its list and finish.
 - **Configuration errors:** a missing key, a bad key or an unknown model is found before any claim is taken, and ends the run without touching the claim. One setup mistake once moved a healthy claim to "left for a handler".
 - **Masking:** an error in a cleanup handler must not hide the original error. Make cleanup tolerate the states it can meet, such as a run that already finished, and report its own failure without replacing the first one: a backend that was down during Ctrl-C once turned the interrupt into a connection error.
 
