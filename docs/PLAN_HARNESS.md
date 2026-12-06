@@ -396,3 +396,14 @@ Prove that the harness works in the browser and on the real default model, say p
   - the cost
   - a run on all 25 claims
   - running on Windows, beyond the scripts being written to work there
+
+## Changes after approval (awaiting the student's approval)
+
+The code-quality remediation of 2026-12-07 changed these approved points. The text above is left as approved.
+
+| Approved | Changed to | Why |
+|---|---|---|
+| Queue-agent limit of `4 × max_claims + 10` model calls (Phase 4) | `6 × max_claims + 10` | The approved retry rule ("a failed claim is tried again", until it fails twice) and the queue instructions need three queue calls per attempt: mark the item in progress, `work_claim`, update the item. Two attempts per claim make six. With four, a run where every claim failed once hit the limit before the last retry; the regression test `test_every_claim_can_fail_once_and_be_retried_within_the_call_limit` shows it. The run budget and the claim limits are unchanged. |
+| `finish_run` refuses while claims are missed, a claim is in progress or an item is unfinished | Also refuses a queue run while one of its claims has no `completed` or `left_for_handler` item; a run scoped to one claim has no list and is unaffected | The brief asks for a to-do list kept up to date with each item done or left for a handler. An empty or erased list let a run finish with nothing to watch. |
+| The queue agent stops when the run budget is spent | It stops when the budget is spent while claims are still missed; with nothing missed it may tick off its list and finish | Matches the plan's criterion that a spent budget interrupts only while claims are missed, now that finishing needs the list ticked off. |
+| The fallback summary names the missed claims (Phase 4 criteria) | It names the claims not reached and the unused slots | `missed` lists every waiting claim while the run is under its cap, so the old summary overstated what the run left undone. |

@@ -50,6 +50,7 @@ For each state change, ask:
 - **Concurrency:** what happens if two processes do this at once? The reseed race, a check in one step and the rebuild in another, let a run opened between them be dropped. Test with a second connection or thread holding the lock.
 - **Idempotency:** what if the same request arrives twice? Interrupting a run, starting a claim and reading are safe to repeat; recording a decision and paying are not, unless the code reads first.
 - **Data integrity:** is history kept when the current state moves on? A claim's `run_id` only says which run holds it *now*; `run_claims` and each event's `run_id` say which runs had it. Reporting must read the history, not the current pointer.
+- **Complete evidence:** does the agent see everything the rules count? The repeat-claim rule counts every claim, "approved, declined or open", but the history once held only the seeded past claims, not the customer's earlier claims in the queue.
 - **Reporting accuracy:** does each count mean exactly what its label says? "Not reached" once listed all 25 waiting claims for a run capped at 2. Test counts with exact values.
 
 ## 5. Recovery
@@ -59,16 +60,18 @@ For each call that crosses a process boundary, ask what happens when it fails *i
 - **Lost response:** the request may have succeeded. Read the state back before retrying a write that isn't safe to repeat: release, decision, payment, finish, opening a run. Only reads and idempotent writes retry blindly.
 - **Partial failure:** a decision saved but payment failed is not a failed claim. Keep what succeeded, report what didn't ("payment failed, decision kept") and don't undo it.
 - **Stale workers:** a worker whose run was interrupted or recovered must stop. It must never report, pay or count another worker's work.
+- **Recover before you count:** a number derived from state that recovery changes must be computed after recovery. The implicit queue cap once counted waiting claims before a stale run released its claim, so one claim was left out.
 - **Run that won't close:** a run that can't finish is interrupted with an accurate summary, and finishing is never bypassed. Opening a run whose response was lost must not leave it running for 15 minutes.
 - **Retries:** count only the attempt's own failures. A run that ended, or a setup error, is not a claim failure. Check that limits allow the retries the process promises: the queue call limit once ran out before every claim could be retried once.
 - **Deadlines:** check them before work starts, not only between steps. The queue agent stops at its next model call once the budget is spent, not at its call limit.
 - **Configuration errors:** a missing key, a bad key or an unknown model is found before any claim is taken, and ends the run without touching the claim. One setup mistake once moved a healthy claim to "left for a handler".
-- **Masking:** an error in a cleanup handler must not hide the original error. Make cleanup tolerate the states it can meet, such as a run that already finished.
+- **Masking:** an error in a cleanup handler must not hide the original error. Make cleanup tolerate the states it can meet, such as a run that already finished, and report its own failure without replacing the first one: a backend that was down during Ctrl-C once turned the interrupt into a connection error.
 
 ## 6. API quality
 
+- **Invariants at the boundary that closes the work:** a rule the brief states ("a to-do list kept up to date") is enforced where the work is closed, not only where it is written. A run once finished with an empty or erased list because only unfinished items were refused.
 - **Typed contracts:** request and response shapes are pydantic models on the backend and matching types in `dashboard/src/api.ts`. A change to one is a change to both.
-- **Structured errors:** every refusal carries a stable `code` as well as its `detail`. Callers branch on the code.
+- **Structured errors:** every refusal carries a stable `code` as well as its `detail`. Callers branch on the code. A client must not assume every 404 or 409 is the backend's JSON: a proxy's HTML page once surfaced as a JSON decoding error.
 - **No logic on display strings:** never decide behaviour by matching English text, in the agent, the CLI or the dashboard. Rewording a message once could have silently stopped run-ending. The same goes for exit codes: derive them from typed outcomes, not from printed lines.
 - **Consistent validation:** the same field gets the same type everywhere (`Text`, not `str`, so `""` is refused with 422 rather than misreported later).
 - **Status words:** show users the status labels, never raw values like "needs_handler".
@@ -83,7 +86,8 @@ High coverage shows that code ran, not that it's right. For each test, ask what 
 - **Negative and boundary cases:** refusals with their codes, caps of 1, empty queues, a claim from another run, duplicates, empty strings.
 - **Intermediate states:** check state mid-run (live counts, a claim still in progress), not only at the end.
 - **Fault injection:** lost responses (the server applied it, the client never heard), 5xx errors, provider rejections, spent deadlines, a run interrupted under a worker. In tests, wrap the app in an `httpx.MockTransport` that relays to the TestClient and alters one path.
-- **Concurrency:** hold a write lock from a second connection or thread and check that the operation waits or refuses.
+- **Concurrency:** hold a write lock from a second connection or thread and check that the operation waits or refuses. For parallel tool calls, assert the state seen *between* the calls, not only the end state, and trace which call actually ran first: reordering calls in the script may not change the order they run in.
+- **Mutate the right thing:** a mutation check must disable every rule that guards the behaviour. Loosening one rule while another still refuses proves nothing.
 - **Through the real entry point:** test both CLI modes, not just the functions they call. Single-claim mode lacked the handling queue mode had because only queue mode was tested end to end.
 - **Never weaken an assertion to pass.** If an expectation changes because the old one encoded a bug, make it stricter and say so in the report.
 
@@ -128,4 +132,5 @@ After every review and remediation cycle:
 
 ### Log
 
+- 2026-12-07 (second pass): remaining Codex findings. Added the checks on complete evidence, recovering before counting, enforcing an invariant where work closes, non-JSON refusals, cleanup that masks errors, the intermediate state of parallel calls, and mutating every guarding rule.
 - 2026-12-07: code-quality audits of the harness (`de91a0d`) and their remediation (`541d877` to `a846ed2`). Added the checks on attempt ownership, lost responses, setup errors, run membership, consistent reads, the reseed race, structured error codes, exact counts, checks that can fail, and fault injection.

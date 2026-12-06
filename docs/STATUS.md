@@ -19,6 +19,7 @@ Open the dashboard at `http://localhost:5173`. The FastAPI operations are docume
 The harness from `docs/PLAN_HARNESS.md` is built on `chana_Blinder/day_5`.
 
 - **Runs:** every agent run is recorded with its cap, time budget, to-do list, summary and counts. One run goes at a time; a run silent for 15 minutes is interrupted. A claim that fails twice is left for a handler (status `needs_handler`).
+- **Claim history:** a customer's history lists their earlier claims from the data and any of their claims in the queue filed before this one, as open, approved, declined or referred.
 - **Documents:** the policy wording and the claims manual are served by section. The agent reads a claim, searches and reads sections only through recorded operations on the claim it holds, and a decision needs the claim and the cited wording section read by the same thread.
 - **Dashboard:** the queue page shows the current run, its to-do list, summary and counts, updated each second. The claim page shows each read and failure with its detail. The instructions page shows the instructions for running the queue and for working a claim.
 
@@ -36,7 +37,7 @@ Run these commands from a second terminal while the app is up.
 - `uv run -m agent --max 5` caps the run at five claims.
 - `uv run -m agent CLM-1001` works only that claim, at most twice. It never touches another claim, even when that one is refused. `--max` can't be combined with a claim ID.
 
-Ctrl-C interrupts the run and returns its claim to the queue. A missing or rejected `OPENROUTER_API_KEY` stops the run without counting a failure against the claim. A failed payment is reported as `payment failed, decision kept`. The command exits with 1 when a claim failed, was left for a handler, was approved but unpaid, or the run did not finish. A run that stops early is interrupted with a summary naming the claims not reached and the slots unused.
+Ctrl-C interrupts the run and returns its claim to the queue. A missing or rejected `OPENROUTER_API_KEY` stops the run without counting a failure against the claim. A failed payment is reported as `payment failed, decision kept`. The command exits with 1 when a claim failed, was left for a handler, was approved but unpaid, or the run did not finish. A run that stops early is interrupted with a summary naming the claims not reached and the slots unused. A queue run finishes only when each of its claims is ticked off on its to-do list. The implicit cap of `uv run -m agent` counts claims freed from a stale run.
 
 The queue reports Approved, Declined or Referred after a decision is complete. An approval over $1,000 appears as Waiting for sign-off. Open the claim, choose an eligible handler, and select **Sign off and pay**. If payment fails after sign-off, the saved approval and sign-off stay visible and **Retry simulated payment** is available. All payments are simulated and recorded in SQLite.
 
@@ -50,4 +51,4 @@ The pilot verification passed on macOS with 34 Python tests, 15 Vitest tests and
 
 The harness verification passed on macOS with 100 Python tests, 21 Vitest tests and 6 Playwright tests. Coverage was 98% for Python and 97.45% for TypeScript statements. A live run, `uv run -m agent --max 5` on the default model after a reseed, decided five claims with no help: four paid and one waiting for sign-off, with the cited wording section read for each. The Playwright MCP walkthrough watched its to-do list tick off.
 
-The integrity fixes after the code-quality audits passed with 120 Python tests, 23 Vitest tests and 6 Playwright tests. Coverage was 98% for Python and 98.08% for TypeScript statements. They were not rerun live.
+The integrity fixes after the code-quality audits passed with 125 Python tests, 23 Vitest tests and 6 Playwright tests. Coverage was 98% for Python and 98.08% for TypeScript statements. They were not rerun live.
