@@ -24,7 +24,7 @@ The harness from `docs/PLAN_HARNESS.md` is built on `chana_Blinder/day_5`.
 
 ### Reseed
 
-`uv run -m backend.reseed` rebuilds the database from `data/`. It refuses while a run is still running. A database from the pilot is refused at startup until it is reseeded.
+`uv run -m backend.reseed` rebuilds the database from `data/` in one transaction. It refuses while a run is still running, including one being opened at the same moment; a run silent for 15 minutes is interrupted first. Restarting the backend keeps the data. A database from the pilot is refused at startup until it is reseeded.
 
 ## Run the UnderCover Agent
 
@@ -34,9 +34,9 @@ Run these commands from a second terminal while the app is up.
 
 - `uv run -m agent` runs the queue agent over every waiting claim: it plans a to-do list, hands each claim to a fresh claim agent, retries failures and finishes with a summary.
 - `uv run -m agent --max 5` caps the run at five claims.
-- `uv run -m agent CLM-1001` works only that claim, at most twice. It never touches another claim, even when that one is refused.
+- `uv run -m agent CLM-1001` works only that claim, at most twice. It never touches another claim, even when that one is refused. `--max` can't be combined with a claim ID.
 
-Ctrl-C interrupts the run and returns its claim to the queue. The command exits with 1 when a claim failed, was left for a handler, or the run did not finish.
+Ctrl-C interrupts the run and returns its claim to the queue. A missing or rejected `OPENROUTER_API_KEY` stops the run without counting a failure against the claim. A failed payment is reported as `payment failed, decision kept`. The command exits with 1 when a claim failed, was left for a handler, was approved but unpaid, or the run did not finish. A run that stops early is interrupted with a summary naming the claims not reached and the slots unused.
 
 The queue reports Approved, Declined or Referred after a decision is complete. An approval over $1,000 appears as Waiting for sign-off. Open the claim, choose an eligible handler, and select **Sign off and pay**. If payment fails after sign-off, the saved approval and sign-off stay visible and **Retry simulated payment** is available. All payments are simulated and recorded in SQLite.
 
@@ -49,3 +49,5 @@ The queue reports Approved, Declined or Referred after a decision is complete. A
 The pilot verification passed on macOS with 34 Python tests, 15 Vitest tests and 5 Playwright tests. Coverage was 97.71% for Python and 96.72% for TypeScript statements. The Playwright MCP walkthrough also verified live activity, completed outcomes, and sign-off with payment recovery.
 
 The harness verification passed on macOS with 100 Python tests, 21 Vitest tests and 6 Playwright tests. Coverage was 98% for Python and 97.45% for TypeScript statements. A live run, `uv run -m agent --max 5` on the default model after a reseed, decided five claims with no help: four paid and one waiting for sign-off, with the cited wording section read for each. The Playwright MCP walkthrough watched its to-do list tick off.
+
+The integrity fixes after the code-quality audits passed with 118 Python tests, 23 Vitest tests and 6 Playwright tests. Coverage was 98% for Python and 98.08% for TypeScript statements. They were not rerun live.
