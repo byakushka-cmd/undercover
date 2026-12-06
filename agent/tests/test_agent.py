@@ -628,3 +628,21 @@ def test_cli_refuses_a_cap_for_one_claim(client, capsys):
         cli.main(["CLM-1001", "--max", "2"])
     assert exited.value.code == 2
     assert "--max" in capsys.readouterr().err
+
+
+def test_cli_a_lost_finish_response_still_reports_the_finished_run(
+    client, monkeypatch, capsys
+):
+    stop_fixture_run(client)
+    monkeypatch.setattr(main, "model", stub)
+    answer(monkeypatch, client, "/finish", lost(client))
+    assert cli.main(["CLM-1001"]) == 0
+    assert "Run finished" in capsys.readouterr().out
+
+
+def test_cli_a_lost_open_response_leaves_no_run_running(client, monkeypatch, capsys):
+    stop_fixture_run(client)
+    answer(monkeypatch, client, "/api/runs", lost(client))
+    assert cli.main(["CLM-1001"]) == 1
+    assert "Could not reach the backend" in capsys.readouterr().err
+    assert client.get("/api/runs/current").json()["status"] == "interrupted"

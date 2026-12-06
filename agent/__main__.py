@@ -96,6 +96,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except httpx.HTTPError as error:
         print(f"Could not reach the backend: {error}", file=sys.stderr)
+        with api.backend() as client:
+            api.interrupt_run(client, run_id, "The run could not be opened cleanly.")
         return 1
     if max_claims is None:
         print("No waiting claims.")

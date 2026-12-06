@@ -82,11 +82,16 @@ def open_run(
     post(client, "/api/runs", body)
 
 
-def interrupt_run(client: httpx.Client, run_id: str, summary: str) -> dict:
-    """Stop a run and release its claims; repeating it changes nothing."""
-    return post(
-        client, f"/api/runs/{run_id}/interrupt", {"summary": summary}, retry=True
-    )
+def interrupt_run(client: httpx.Client, run_id: str, summary: str) -> dict | None:
+    """Stop a run and release its claims, unless it finished or was never opened."""
+    try:
+        return post(
+            client, f"/api/runs/{run_id}/interrupt", {"summary": summary}, retry=True
+        )
+    except Refused as refused:
+        if refused.code not in {"run_finished", "not_found"}:
+            raise
+        return None
 
 
 def shortfall(counts: dict) -> str:
@@ -100,9 +105,17 @@ def close_run(client: httpx.Client, run_id: str, summary: str) -> dict:
     run = get(client, f"/api/runs/{run_id}")
     if run["status"] != "running":
         return run
+    finish = f"/api/runs/{run_id}/finish"
     try:
-        return post(client, f"/api/runs/{run_id}/finish", {"summary": summary})
+        try:
+            return post(client, finish, {"summary": summary})
+        except httpx.TransportError:
+            current = get(client, f"/api/runs/{run_id}")
+            if current["status"] != "running":
+                return current
+            return post(client, finish, {"summary": summary})
     except Refused as refused:
         if refused.code != "run_unfinished":
             raise
-    return interrupt_run(client, run_id, f"{summary} {shortfall(run['counts'])}")
+    stopped = f"{summary} {shortfall(run['counts'])}"
+    return interrupt_run(client, run_id, stopped) or get(client, f"/api/runs/{run_id}")
