@@ -1,9 +1,12 @@
+import sqlite3
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import reseed, workflow
+from backend import reseed, runs, workflow
 from backend.main import app
 
 DECISION = {
@@ -242,6 +245,7 @@ def test_finish_requires_every_claim_dealt_with(client):
         "approved_unpaid": 1,
         "left_for_handler": 0,
         "not_reached": [],
+        "unused_slots": 0,
     }
     assert (
         client.post("/api/runs/run-1/finish", json={"summary": "Again"}).status_code
@@ -336,3 +340,151 @@ def test_todo_list_must_match_the_claims(client):
     assert run(client)["todos"][0]["status"] == "completed"
     assert write("CLM-1002", "in_progress").status_code == 200
     assert write("CLM-1002", "pending").status_code == 200
+
+
+def test_conflicts_carry_a_code(client, clock):
+    open_run(client, max_claims=1)
+    assert start(client, "CLM-1001").status_code == 200
+    assert start(client, "CLM-1002", thread_id="t2").json()["code"] == "cap_reached"
+    assert release(client, "CLM-1001", "other").json()["code"] == "not_owner"
+    assert start(client, "CLM-1001", "no-such-run").json()["code"] == "run_not_running"
+    release(client, "CLM-1001")
+    clock(minutes=31)
+    assert (
+        start(client, "CLM-1001", thread_id="t3").json()["code"] == "run_budget_spent"
+    )
+    assert run(client)["budget_spent"] is True
+
+
+def test_a_run_keeps_its_claims_and_history_after_another_run(client):
+    open_run(client, "run-a", max_claims=2)
+    start(client, "CLM-1001", "run-a")
+    release(client, "CLM-1001")
+    client.post("/api/runs/run-a/interrupt", json={"summary": "Stopped"})
+    open_run(client, "run-b", max_claims=1)
+    start(client, "CLM-1001", "run-b", "t2")
+    decide(client, "CLM-1001", "t2")
+    assert run(client, "run-a")["claim_ids"] == ["CLM-1001"]
+    assert run(client, "run-b")["claim_ids"] == ["CLM-1001"]
+    events = [
+        (event["event_type"], event["run_id"])
+        for event in claim(client, "CLM-1001")["activity"]
+    ]
+    assert events == [
+        ("started", "run-a"),
+        ("failed", "run-a"),
+        ("started", "run-b"),
+        ("claim_read", "run-b"),
+        ("section_read", "run-b"),
+        ("decided", "run-b"),
+    ]
+
+
+def test_not_reached_names_only_what_the_run_left_undone(client):
+    open_run(client, max_claims=3)
+    start(client, "CLM-1001")
+    decide(client, "CLM-1001")
+    start(client, "CLM-1002", thread_id="t2")
+    release(client, "CLM-1002", "t2")
+    live = run(client)["counts"]
+    assert live["worked"] == 2
+    assert live["decided"] == 1
+    stopped = client.post("/api/runs/run-1/interrupt", json={"summary": "Stopped"})
+    counts = stopped.json()["counts"]
+    assert counts["not_reached"] == ["CLM-1002"]
+    assert counts["unused_slots"] == 1
+
+    open_run(client, "run-2", claim_id="CLM-1003", max_claims=1)
+    scoped = client.post("/api/runs/run-2/interrupt", json={"summary": "Stopped"})
+    assert scoped.json()["counts"]["not_reached"] == ["CLM-1003"]
+    assert scoped.json()["counts"]["unused_slots"] == 0
+
+
+def test_reading_the_current_run_recovers_a_stale_run(client, clock):
+    open_run(client)
+    start(client, "CLM-1001")
+    assert client.get("/api/runs/current").json()["status"] == "running"
+    clock(minutes=16)
+    current = client.get("/api/runs/current").json()
+    assert current["status"] == "interrupted"
+    assert current["summary"] == "Interrupted: no activity for 15 minutes"
+    saved = claim(client, "CLM-1001")
+    assert saved["status"] == "waiting"
+    assert saved["failed_attempts"] == 0
+
+
+def test_todo_items_must_belong_to_the_run(client):
+    open_run(client, "run-a", max_claims=1)
+    start(client, "CLM-1001", "run-a")
+    decide(client, "CLM-1001")
+    client.post("/api/runs/run-a/finish", json={"summary": "Done"})
+    open_run(client, "run-b", max_claims=2)
+
+    def write(*items):
+        todos = [
+            {"claim_id": claim_id, "content": f"Work {claim_id}", "status": status}
+            for claim_id, status in items
+        ]
+        return client.put("/api/runs/run-b/todos", json={"todos": todos})
+
+    other_run = write(("CLM-1001", "completed"))
+    assert other_run.status_code == 409
+    assert other_run.json()["code"] == "todo_invalid"
+    assert "CLM-1001" in other_run.json()["detail"]
+    twice = write(("CLM-1002", "pending"), ("CLM-1002", "in_progress"))
+    assert twice.status_code == 409
+    assert "CLM-1002" in twice.json()["detail"]
+    assert write(("", "pending")).status_code == 422
+    assert run(client, "run-b")["todos"] == []
+
+
+def test_run_reads_are_one_snapshot(client, monkeypatch):
+    open_run(client)
+    store = client.app.state.store
+    writes = []
+    todos = runs._todos
+
+    def write_meanwhile(connection, run_id):
+        other = sqlite3.connect(store.path, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE claims SET status = 'decided'")
+            other.commit()
+            writes.append("committed")
+        except sqlite3.OperationalError:
+            other.rollback()
+            writes.append("blocked")
+        finally:
+            other.close()
+        return todos(connection, run_id)
+
+    monkeypatch.setattr(runs, "_todos", write_meanwhile)
+    seen = run(client)
+    assert writes == ["blocked"]
+    assert len(seen["missed"]) == 25
+
+
+def test_reseed_waits_for_a_run_being_opened(client):
+    store = client.app.state.store
+    opening = threading.Event()
+
+    def open_slowly():
+        other = sqlite3.connect(store.path)
+        other.execute("BEGIN IMMEDIATE")
+        stamp = datetime.now(UTC).isoformat()
+        other.execute(
+            "INSERT INTO runs (run_id, max_claims, status, started_at, last_seen_at,"
+            " deadline_at) VALUES ('run-x', 1, 'running', ?, ?, ?)",
+            (stamp, stamp, stamp),
+        )
+        opening.set()
+        time.sleep(0.3)
+        other.commit()
+        other.close()
+
+    thread = threading.Thread(target=open_slowly)
+    thread.start()
+    opening.wait()
+    assert reseed.main() == 1
+    thread.join()
+    assert run(client, "run-x")["status"] == "running"

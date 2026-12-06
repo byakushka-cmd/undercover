@@ -87,6 +87,7 @@ export const claim = {
   activity: [
     {
       event_id: 1,
+      run_id: "run-1",
       thread_id: "run",
       event_type: "claim_read",
       detail: "",

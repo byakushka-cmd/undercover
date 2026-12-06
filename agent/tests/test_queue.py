@@ -205,8 +205,8 @@ def test_refusals_use_no_slot_and_count_no_failure(client):
     )
     assert lines[:4] == [
         "CLM-1001: not started, the claim is decided",
-        "CLM-1002: not started, the claim is waiting for sign off",
-        "CLM-1003: not started, the claim is needs handler",
+        "CLM-1002: not started, the claim is waiting for sign-off",
+        "CLM-1003: not started, the claim is left for a handler",
         "CLM-9999: not started, claim not found",
     ]
     assert run["claim_ids"] == ["CLM-1004"]
@@ -293,7 +293,8 @@ def test_a_model_that_keeps_stopping_is_interrupted_with_a_true_summary(client):
     )
     assert "CLM-1001" in run["summary"]
     assert run["counts"]["worked"] == 0
-    assert "CLM-1001" in run["counts"]["not_reached"]
+    assert run["counts"]["not_reached"] == []
+    assert run["counts"]["unused_slots"] == 1
     assert "in_progress" not in statuses(client).values()
 
 
@@ -394,7 +395,8 @@ def test_spent_budget_interrupts_a_run_with_claims_missed(client):
     run = run_queue(client, 2, messages(), lines=lines)
     assert run["status"] == "interrupted"
     assert "run budget spent" in run["summary"]
-    assert "CLM-1002" in run["counts"]["not_reached"]
+    assert run["counts"]["not_reached"] == []
+    assert run["counts"]["unused_slots"] == 1
     assert run["counts"]["worked"] == 1
     assert lines == ["CLM-1001: approve, $420.00 (paid)"]
 
@@ -533,7 +535,8 @@ def test_cli_one_claim_never_touches_other_claims(client, monkeypatch, capsys):
 
     assert cli.main(["CLM-1001"]) == 1
     assert (
-        "CLM-1001: not started, the claim is needs handler" in capsys.readouterr().err
+        "CLM-1001: not started, the claim is left for a handler"
+        in capsys.readouterr().err
     )
     assert untouched(client)
 

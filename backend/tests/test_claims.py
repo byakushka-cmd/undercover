@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import runs
 from backend.main import app
 from backend.store import ROOT, SEED_FILES, OutdatedDatabase, Store
 
@@ -289,5 +290,9 @@ def test_pilot_database_is_refused_until_reseeded(tmp_path):
         connection.execute("ALTER TABLE claims DROP COLUMN failed_attempts")
     with pytest.raises(OutdatedDatabase, match=r"uv run -m backend\.reseed"):
         store.initialize()
-    store.reseed()
+    runs.reseed(store)
     assert len(store.list_claims()) == 25
+    with store.connect(write=True) as connection:
+        connection.execute("DROP TABLE run_claims")
+    with pytest.raises(OutdatedDatabase):
+        store.initialize()

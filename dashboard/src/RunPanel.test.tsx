@@ -16,7 +16,16 @@ const run: Run = {
   max_claims: 5,
   status: "running",
   summary: null,
-  counts: null,
+  counts: {
+    worked: 3,
+    decided: 1,
+    waiting_for_sign_off: 0,
+    approved_unpaid: 0,
+    left_for_handler: 1,
+    not_reached: [],
+    unused_slots: 0,
+  },
+  budget_spent: false,
   started_at: "2026-12-06T10:00:00Z",
   finished_at: null,
   todos: [
@@ -73,6 +82,7 @@ it("shows a finished run's summary and counts", async () => {
       approved_unpaid: 0,
       left_for_handler: 1,
       not_reached: [],
+      unused_slots: 0,
     },
   };
   serve(
@@ -104,6 +114,7 @@ it("shows an interrupted run with the claims it did not reach", async () => {
       approved_unpaid: 0,
       left_for_handler: 0,
       not_reached: ["CLM-1001"],
+      unused_slots: 0,
     },
   };
   serve(
@@ -129,7 +140,12 @@ it("shows a run that fails to load", async () => {
 });
 
 it("shows each read and failure with its detail", async () => {
-  const event = { thread_id: "t1", document: null, section: null };
+  const event = {
+    run_id: "run-1",
+    thread_id: "t1",
+    document: null,
+    section: null,
+  };
   const detailed: ClaimDetail = {
     ...claim,
     status: "needs_handler",
@@ -178,4 +194,36 @@ it("shows each read and failure with its detail", async () => {
     screen.getByText("Left for a handler after two failed attempts"),
   ).toBeTruthy();
   expect(screen.getAllByText("Left for a handler").length).toBeGreaterThan(0);
+});
+
+it("keeps the counts for the end of the run and names unused slots", async () => {
+  const stopped: Run = {
+    ...run,
+    status: "interrupted",
+    summary: "The agent stopped before finishing the run: run budget spent.",
+    counts: { ...run.counts, not_reached: ["CLM-1002"], unused_slots: 2 },
+  };
+  const responses = [run, stopped];
+  serve(
+    () => Response.json([]),
+    () => Response.json(responses.shift() ?? stopped),
+  );
+  render(<App />);
+  expect(await screen.findByText("Running")).toBeTruthy();
+  expect(screen.queryByLabelText("Run counts")).toBeNull();
+  expect(
+    await screen.findByText("Interrupted", {}, { timeout: 3000 }),
+  ).toBeTruthy();
+  expect(screen.getByLabelText("Run counts").textContent).toContain("Worked3");
+  expect(screen.getByText("Not reached: CLM-1002")).toBeTruthy();
+  expect(screen.getByText("2 slots in the cap were not used.")).toBeTruthy();
+});
+
+it("labels the run panel while it loads", () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => new Promise<Response>(() => undefined)),
+  );
+  render(<App />);
+  expect(screen.getByRole("region", { name: "Current run" })).toBeTruthy();
 });

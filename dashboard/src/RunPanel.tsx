@@ -10,7 +10,7 @@ import {
 import { useResource } from "./useResource";
 
 function Counts({ run }: Readonly<{ run: Run }>) {
-  if (!run.counts) return null;
+  if (run.status === "running") return null;
   const { counts } = run;
   const rows = [
     ["Worked", counts.worked],
@@ -31,6 +31,13 @@ function Counts({ run }: Readonly<{ run: Run }>) {
       </dl>
       {counts.not_reached.length > 0 && (
         <p>Not reached: {counts.not_reached.join(", ")}</p>
+      )}
+      {counts.unused_slots > 0 && (
+        <p>
+          {counts.unused_slots === 1
+            ? "1 slot in the cap was not used."
+            : `${String(counts.unused_slots)} slots in the cap were not used.`}
+        </p>
       )}
     </>
   );
@@ -83,6 +90,7 @@ export function RunPanel() {
           Could not load the current run. {error}
         </p>
       )}
+      {run === undefined && <h2 id="run-heading">Current run</h2>}
       {run === undefined && !error && <p>Loading the current run…</p>}
       {run === null && <h2 id="run-heading">No runs yet</h2>}
       {run && <RunDetails run={run} />}

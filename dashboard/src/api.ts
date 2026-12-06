@@ -33,6 +33,7 @@ export interface RunCounts {
   approved_unpaid: number;
   left_for_handler: number;
   not_reached: string[];
+  unused_slots: number;
 }
 
 export interface Run {
@@ -41,7 +42,8 @@ export interface Run {
   max_claims: number;
   status: RunStatus;
   summary: string | null;
-  counts: RunCounts | null;
+  counts: RunCounts;
+  budget_spent: boolean;
   started_at: string;
   finished_at: string | null;
   todos: Todo[];
@@ -90,6 +92,7 @@ export type EventType =
 
 export interface Activity {
   event_id: number;
+  run_id: string | null;
   thread_id: string | null;
   event_type: EventType;
   detail: string;
@@ -168,19 +171,27 @@ export interface ClaimDetail extends ClaimSummary {
   activity: Activity[];
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
 async function request<T>(path: string, options: RequestInit): Promise<T> {
   const response = await fetch(path, options);
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => null);
-    if (
+    const detail =
       body &&
       typeof body === "object" &&
       "detail" in body &&
       typeof body.detail === "string"
-    ) {
-      throw new Error(body.detail);
-    }
-    throw new Error(`The backend returned ${String(response.status)}.`);
+        ? body.detail
+        : `The backend returned ${String(response.status)}.`;
+    throw new ApiError(detail, response.status);
   }
   return (await response.json()) as T;
 }
@@ -190,11 +201,12 @@ export function loadQueue(signal: AbortSignal): Promise<ClaimSummary[]> {
 }
 
 export async function loadCurrentRun(signal: AbortSignal): Promise<Run | null> {
-  const response = await fetch("/api/runs/current", { signal });
-  if (response.status === 404) return null;
-  if (!response.ok)
-    throw new Error(`The backend returned ${String(response.status)}.`);
-  return (await response.json()) as Run;
+  try {
+    return await request<Run>("/api/runs/current", { signal });
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
 }
 
 export function loadClaim(

@@ -1,9 +1,7 @@
 """The UnderCover backend."""
 
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
@@ -36,14 +34,13 @@ from backend.schemas import (
     ThreadInput,
     TodosInput,
 )
-from backend.store import ROOT, MissingRecord, Store
+from backend.store import MissingRecord, Store, database_path
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     """Prepare the SQLite database for API requests."""
-    path = Path(os.getenv("UNDERCOVER_DB") or ROOT / "undercover.sqlite3")
-    store = Store(path)
+    store = Store(database_path())
     store.initialize()
     application.state.store = store
     yield
@@ -55,7 +52,7 @@ app = FastAPI(title="UnderCover", lifespan=lifespan)
 @app.exception_handler(MissingRecord)
 async def missing_record(_request: Request, error: MissingRecord) -> JSONResponse:
     """Report an unknown record."""
-    return JSONResponse({"detail": str(error)}, status_code=404)
+    return JSONResponse({"detail": str(error), "code": "not_found"}, status_code=404)
 
 
 def get_store(request: Request) -> Store:
@@ -96,7 +93,7 @@ def list_document_sections(document: str, store: Database) -> SectionList:
 @app.exception_handler(workflow.WorkflowConflict)
 async def conflict(_request: Request, error: workflow.WorkflowConflict) -> JSONResponse:
     """Report an action blocked by the current state."""
-    return JSONResponse({"detail": str(error)}, status_code=409)
+    return JSONResponse({"detail": str(error), "code": error.code}, status_code=409)
 
 
 @app.exception_handler(workflow.InvalidDecision)
@@ -104,7 +101,9 @@ async def invalid_decision(
     _request: Request, error: workflow.InvalidDecision
 ) -> JSONResponse:
     """Report an invalid policy citation."""
-    return JSONResponse({"detail": str(error)}, status_code=422)
+    return JSONResponse(
+        {"detail": str(error), "code": "invalid_section"}, status_code=422
+    )
 
 
 @app.post("/api/claims/{claim_id}/start", operation_id="start_claim")

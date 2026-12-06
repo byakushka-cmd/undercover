@@ -1,8 +1,9 @@
 """SQLite storage for the claims pilot."""
 
 import json
+import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -88,6 +89,11 @@ CREATE TABLE IF NOT EXISTS runs (
     deadline_at TEXT NOT NULL,
     finished_at TEXT
 );
+CREATE TABLE IF NOT EXISTS run_claims (
+    run_id TEXT NOT NULL REFERENCES runs,
+    claim_id TEXT NOT NULL REFERENCES claims,
+    PRIMARY KEY (run_id, claim_id)
+);
 CREATE TABLE IF NOT EXISTS run_todos (
     run_id TEXT NOT NULL REFERENCES runs,
     position INTEGER NOT NULL,
@@ -120,6 +126,7 @@ CREATE TABLE IF NOT EXISTS payments (
 CREATE TABLE IF NOT EXISTS claim_activity (
     event_id INTEGER PRIMARY KEY,
     claim_id TEXT NOT NULL REFERENCES claims,
+    run_id TEXT REFERENCES runs,
     thread_id TEXT,
     event_type TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '',
@@ -127,8 +134,13 @@ CREATE TABLE IF NOT EXISTS claim_activity (
     section INTEGER,
     occurred_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS claim_activity_claim ON claim_activity(claim_id);
+CREATE INDEX IF NOT EXISTS claim_activity_claim ON claim_activity(claim_id)
 """
+REQUIRED_COLUMNS = {
+    "claims": "failed_attempts",
+    "claim_activity": "run_id",
+    "run_claims": "claim_id",
+}
 DETAIL_QUERY = """
 SELECT claims.*, customers.payload AS customer, policies.payload AS policy,
        plans.payload AS plan, decisions.outcome
@@ -150,7 +162,12 @@ class MissingRecord(Exception):
 
 
 class OutdatedDatabase(Exception):
-    """Identify a database created before the harness."""
+    """Identify a database created before the current schema."""
+
+
+def database_path() -> Path:
+    """Locate the SQLite file, from `UNDERCOVER_DB` or the repo root."""
+    return Path(os.getenv("UNDERCOVER_DB") or ROOT / "undercover.sqlite3")
 
 
 def row_dict(row: sqlite3.Row | None) -> dict | None:
@@ -209,53 +226,63 @@ class Store:
 
     @contextmanager
     def connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        """Open a connection and optionally serialize a write transaction."""
+        """Open one transaction: a consistent read, or a serialized write."""
         with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys = ON")
-            if write:
-                connection.execute("BEGIN IMMEDIATE")
+            connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield connection
 
     def initialize(self) -> None:
         """Create the schema and seed a new database."""
-        with self.connect() as connection:
-            columns = connection.execute("PRAGMA table_info(claims)").fetchall()
-            if columns and "failed_attempts" not in {row["name"] for row in columns}:
-                raise OutdatedDatabase(
-                    "Database predates the harness: run `uv run -m backend.reseed`"
-                )
-            connection.executescript(SCHEMA)
         with self.connect(write=True) as connection:
-            if connection.execute("SELECT 1 FROM claims LIMIT 1").fetchone() is None:
-                self._seed(connection)
-
-    def running_run(self) -> sqlite3.Row | None:
-        """Read the run that is still running, if the database has one."""
-        with self.connect() as connection:
-            if not connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'"
-            ).fetchone():
-                return None
-            return connection.execute(
-                "SELECT * FROM runs WHERE status = 'running'"
-            ).fetchone()
-
-    def reseed(self) -> None:
-        """Drop every table and seed the database again."""
-        with closing(sqlite3.connect(self.path)) as connection:
-            tables = [
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'"
-                    " AND name NOT LIKE 'sqlite_%'"
+            if self._outdated(connection):
+                raise OutdatedDatabase(
+                    "Database predates the current schema:"
+                    " run `uv run -m backend.reseed`"
                 )
-            ]
-            connection.executescript(
-                "PRAGMA foreign_keys = OFF;"
-                + "".join(f'DROP TABLE IF EXISTS "{name}";' for name in tables)
+            self._create(connection)
+        with self.connect(write=True) as connection:
+            self._seed_if_empty(connection)
+
+    def reseed(self, check: Callable[[sqlite3.Connection], None]) -> None:
+        """Rebuild the database in one transaction, once `check` allows it."""
+        with self.connect(write=True) as connection:
+            check(connection)
+            connection.execute("PRAGMA defer_foreign_keys = ON")
+            for name in self._tables(connection):
+                connection.execute(f'DROP TABLE "{name}"')
+            self._create(connection)
+            self._seed_if_empty(connection)
+
+    @staticmethod
+    def _tables(connection: sqlite3.Connection) -> set[str]:
+        return {
+            row["name"]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+                " AND name NOT LIKE 'sqlite_%'"
             )
-        self.initialize()
+        }
+
+    def _outdated(self, connection: sqlite3.Connection) -> bool:
+        if "claims" not in self._tables(connection):
+            return False
+        return any(
+            column
+            not in {
+                row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
+            }
+            for table, column in REQUIRED_COLUMNS.items()
+        )
+
+    def _create(self, connection: sqlite3.Connection) -> None:
+        for statement in SCHEMA.split(";"):
+            connection.execute(statement)
+
+    def _seed_if_empty(self, connection: sqlite3.Connection) -> None:
+        if connection.execute("SELECT 1 FROM claims LIMIT 1").fetchone() is None:
+            self._seed(connection)
 
     def _seed(self, connection: sqlite3.Connection) -> None:
         plans = self._read("plans.json")
@@ -329,40 +356,44 @@ class Store:
     def get_claim(self, claim_id: str) -> ClaimDetail:
         """Read full claim evidence with its policy and customer."""
         with self.connect() as connection:
-            connection.execute("BEGIN")
-            row = connection.execute(DETAIL_QUERY, (claim_id,)).fetchone()
-            if row is None:
-                raise MissingRecord("Claim not found")
-            policy = json.loads(row["policy"])
-            add_ons = {
-                item["add_on_id"]: json.loads(item["payload"])
-                for item in connection.execute("SELECT add_on_id, payload FROM add_ons")
+            return self.claim_detail(connection, claim_id)
+
+    @staticmethod
+    def claim_detail(connection: sqlite3.Connection, claim_id: str) -> ClaimDetail:
+        """Read full claim evidence within the caller's transaction."""
+        row = connection.execute(DETAIL_QUERY, (claim_id,)).fetchone()
+        if row is None:
+            raise MissingRecord("Claim not found")
+        policy = json.loads(row["policy"])
+        add_ons = {
+            item["add_on_id"]: json.loads(item["payload"])
+            for item in connection.execute("SELECT add_on_id, payload FROM add_ons")
+        }
+        decision = connection.execute(
+            "SELECT * FROM decisions WHERE claim_id = ?", (claim_id,)
+        ).fetchone()
+        sign_off = connection.execute(SIGN_OFF_QUERY, (claim_id,)).fetchone()
+        payment = connection.execute(
+            "SELECT * FROM payments WHERE claim_id = ?", (claim_id,)
+        ).fetchone()
+        activity = connection.execute(
+            "SELECT * FROM claim_activity WHERE claim_id = ? ORDER BY event_id",
+            (claim_id,),
+        )
+        return ClaimDetail.model_validate(
+            {
+                **json.loads(row["payload"]),
+                "status": row["status"],
+                "outcome": row["outcome"],
+                "failed_attempts": row["failed_attempts"],
+                "run_id": row["run_id"],
+                "customer": json.loads(row["customer"]),
+                "policy": policy,
+                "plan": json.loads(row["plan"]),
+                "add_ons": [add_ons[key] for key in policy["add_ons"]],
+                "decision": row_dict(decision),
+                "sign_off": row_dict(sign_off),
+                "payment": row_dict(payment),
+                "activity": [dict(event) for event in activity],
             }
-            decision = connection.execute(
-                "SELECT * FROM decisions WHERE claim_id = ?", (claim_id,)
-            ).fetchone()
-            sign_off = connection.execute(SIGN_OFF_QUERY, (claim_id,)).fetchone()
-            payment = connection.execute(
-                "SELECT * FROM payments WHERE claim_id = ?", (claim_id,)
-            ).fetchone()
-            activity = connection.execute(
-                "SELECT * FROM claim_activity WHERE claim_id = ? ORDER BY event_id",
-                (claim_id,),
-            )
-            return ClaimDetail.model_validate(
-                {
-                    **json.loads(row["payload"]),
-                    "status": row["status"],
-                    "outcome": row["outcome"],
-                    "failed_attempts": row["failed_attempts"],
-                    "run_id": row["run_id"],
-                    "customer": json.loads(row["customer"]),
-                    "policy": policy,
-                    "plan": json.loads(row["plan"]),
-                    "add_ons": [add_ons[key] for key in policy["add_ons"]],
-                    "decision": row_dict(decision),
-                    "sign_off": row_dict(sign_off),
-                    "payment": row_dict(payment),
-                    "activity": [dict(event) for event in activity],
-                }
-            )
+        )

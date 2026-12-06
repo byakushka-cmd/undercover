@@ -404,7 +404,7 @@ def test_second_failure_leaves_the_claim_for_a_handler(client):
             main.run("CLM-1001", attempt, RUN, llm)
     assert failed.value.left_for_handler
     assert client.get("/api/claims/CLM-1001").json()["status"] == "needs_handler"
-    with pytest.raises(main.ClaimRefused, match="needs handler"):
+    with pytest.raises(main.ClaimRefused, match="left for a handler"):
         main.run("CLM-1001", "third", RUN, stub())
 
 

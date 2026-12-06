@@ -54,6 +54,7 @@ class Payment(BaseModel):
 
 class Activity(BaseModel):
     event_id: int
+    run_id: str | None
     thread_id: str | None
     event_type: EventType
     detail: str
@@ -193,7 +194,7 @@ class RunInput(BaseModel):
 
 
 class Todo(BaseModel):
-    claim_id: str | None
+    claim_id: Text | None
     content: Text
     status: TodoStatus
 
@@ -213,6 +214,7 @@ class RunCounts(BaseModel):
     approved_unpaid: int
     left_for_handler: int
     not_reached: list[str]
+    unused_slots: int
 
 
 class Run(BaseModel):
@@ -221,7 +223,8 @@ class Run(BaseModel):
     max_claims: int
     status: RunStatus
     summary: str | None
-    counts: RunCounts | None
+    counts: RunCounts
+    budget_spent: bool
     started_at: str
     last_seen_at: str
     deadline_at: str

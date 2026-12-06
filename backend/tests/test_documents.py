@@ -3,6 +3,7 @@ import re
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import store as store_module
 from backend.instructions import CLAIM, QUEUE
 from backend.main import app
 
@@ -134,3 +135,17 @@ def test_instructions_for_both_agents(client):
     assert CLAIM.strip()
     assert not re.search(r"CLM-\d{4}", QUEUE + CLAIM)
     assert client.post("/api/agent-instructions", json={}).status_code == 405
+
+
+def test_a_claim_read_that_fails_is_not_recorded(client, monkeypatch):
+    class Broken:
+        @staticmethod
+        def model_validate(data):
+            raise RuntimeError("evidence could not be built")
+
+    monkeypatch.setattr(store_module, "ClaimDetail", Broken)
+    with pytest.raises(RuntimeError):
+        client.post(f"{PATH}/read", json=THREAD)
+    monkeypatch.undo()
+    events = [event["event_type"] for event in client.get(PATH).json()["activity"]]
+    assert "claim_read" not in events
