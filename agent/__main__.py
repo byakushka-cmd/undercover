@@ -71,6 +71,7 @@ def _open(client: httpx.Client, run_id: str, claim_id: str | None, cap: int | No
     if claim_id:
         api.open_run(client, run_id, 1, claim_id)
         return 1
+    api.recover_stale_runs(client)
     waiting = api.waiting_claim_ids(client)
     if not waiting:
         return None
@@ -117,10 +118,13 @@ def main(argv: list[str] | None = None) -> int:
             run = run_queue(max_claims, run_id, report=report)
             clean = not any(outcome.kind in PROBLEMS for outcome in outcomes)
     except BaseException:
-        with api.backend() as client:
-            api.interrupt_run(
-                client, run_id, "Interrupted before the run could finish."
-            )
+        try:
+            with api.backend() as client:
+                api.interrupt_run(
+                    client, run_id, "Interrupted before the run could finish."
+                )
+        except httpx.HTTPError as error:
+            print(f"Could not interrupt the run {run_id}: {error}", file=sys.stderr)
         raise
     print_run(run)
     problems = run["status"] != "finished" or run["counts"]["left_for_handler"]

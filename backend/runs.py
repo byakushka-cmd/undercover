@@ -297,13 +297,23 @@ def finish_run(store: Store, run_id: str, summary: str) -> Run:
             raise WorkflowConflict(
                 "run_unfinished", "A claim of this run is still in progress"
             )
-        if any(
-            todo.status in {"pending", "in_progress"}
-            for todo in _todos(connection, run_id)
-        ):
+        todos = _todos(connection, run_id)
+        if any(todo.status in {"pending", "in_progress"} for todo in todos):
             raise WorkflowConflict(
                 "run_unfinished", "The to-do list still has unfinished items"
             )
+        if run["claim_id"] is None:
+            ticked = {todo.claim_id for todo in todos if todo.status in FINISHED_TODOS}
+            unticked = [
+                row["claim_id"]
+                for row in _run_claims(connection, run_id)
+                if row["claim_id"] not in ticked
+            ]
+            if unticked:
+                raise WorkflowConflict(
+                    "run_unfinished",
+                    f"No finished to-do item for {', '.join(unticked)}",
+                )
         _close(store, connection, run, "finished", summary)
         return _run(store, connection, run_id)
 

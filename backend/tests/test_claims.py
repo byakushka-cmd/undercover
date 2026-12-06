@@ -296,3 +296,20 @@ def test_pilot_database_is_refused_until_reseeded(tmp_path):
         connection.execute("DROP TABLE run_claims")
     with pytest.raises(OutdatedDatabase):
         store.initialize()
+
+
+def test_customer_history_includes_earlier_claims_in_the_queue(client):
+    earlier = client.get("/api/claims/CLM-1005").json()
+    assert earlier["customer"]["previous_claims"] == []
+    later = client.get("/api/claims/CLM-1006").json()
+    assert later["customer"]["previous_claims"] == [
+        {
+            "claim_id": "CLM-1005",
+            "filed_on": earlier["submitted_on"],
+            "incident_date": earlier["incident_date"],
+            "claim_type": earlier["claim_type"],
+            "summary": earlier["summary"],
+            "outcome": "open",
+            "amount_paid_cents": 0,
+        }
+    ]

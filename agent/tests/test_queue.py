@@ -5,7 +5,7 @@ import httpx2
 import openai
 import pytest
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from agent import __main__ as cli
 from agent import api, main, queue
@@ -160,7 +160,14 @@ def test_cap_stops_new_claims(client):
     run = run_queue(
         client,
         2,
-        [work("CLM-1001"), work("CLM-1002"), work("CLM-1003"), finish(), DONE],
+        [
+            work("CLM-1001"),
+            work("CLM-1002"),
+            work("CLM-1003"),
+            todos(("CLM-1001", "completed"), ("CLM-1002", "completed")),
+            finish(),
+            DONE,
+        ],
         lines=lines,
     )
     assert lines[2] == "CLM-1003: not started, the run has reached its cap"
@@ -177,7 +184,16 @@ def test_cap_of_one(client):
 
 def test_cap_above_the_queue_works_every_claim(client):
     ids = [f"CLM-{number}" for number in range(1001, 1026)]
-    run = run_queue(client, 30, [*(work(claim_id) for claim_id in ids), finish(), DONE])
+    run = run_queue(
+        client,
+        30,
+        [
+            *(work(claim_id) for claim_id in ids),
+            todos(*((claim_id, "completed") for claim_id in ids)),
+            finish(),
+            DONE,
+        ],
+    )
     assert run["status"] == "finished"
     assert run["counts"]["worked"] == 25
     assert "waiting" not in statuses(client).values()
@@ -229,7 +245,14 @@ def test_failed_claim_is_retried_without_a_second_slot(client):
     run = run_queue(
         client,
         2,
-        [work("CLM-1001"), work("CLM-1002"), work("CLM-1001"), finish(), DONE],
+        [
+            work("CLM-1001"),
+            work("CLM-1002"),
+            work("CLM-1001"),
+            todos(("CLM-1001", "completed"), ("CLM-1002", "completed")),
+            finish(),
+            DONE,
+        ],
         claims,
         lines,
     )
@@ -271,6 +294,7 @@ def test_finishing_early_is_refused_and_stopping_is_sent_back(client):
             finish("Too early."),
             AIMessage(content="I am done."),
             work("CLM-1002"),
+            todos(("CLM-1001", "completed"), ("CLM-1002", "completed")),
             finish("Two decided."),
             DONE,
         ]
@@ -334,6 +358,7 @@ def test_work_and_finish_together_never_finish_early(client):
                 call("work_claim", claim_id="CLM-1001"), call("finish_run", summary="x")
             ),
             work("CLM-1002"),
+            todos(("CLM-1001", "completed"), ("CLM-1002", "completed")),
             finish("Two decided."),
             DONE,
         ],
@@ -345,21 +370,38 @@ def test_work_and_finish_together_never_finish_early(client):
 
 def test_todos_and_work_together_never_store_a_false_item(client):
     item = {"claim_id": "CLM-1001", "content": "Work CLM-1001", "status": "completed"}
-    run = run_queue(
-        client,
-        1,
+    during = []
+    calls = [
+        call("write_todos", todos=[item]),
+        call("work_claim", claim_id="CLM-1001"),
+    ]
+
+    def claims(claim_id, attempt):
+        during.append(client.get("/api/runs/current").json()["todos"])
+        return decides()
+
+    model = queue_model(
         [
-            ask(
-                call("write_todos", todos=[item]),
-                call("work_claim", claim_id="CLM-1001"),
-            ),
+            ask(*calls),
             todos(("CLM-1001", "completed")),
             finish(),
             DONE,
-        ],
+        ]
     )
+    open_run(client, 1)
+    run = queue.run_queue(1, RUN, queue.Models(model, claims))
+    replies = {
+        message.name: message.content
+        for message in model.observed[1]
+        if isinstance(message, ToolMessage)
+    }
+    assert during == [[]]
+    if replies["write_todos"] == "To-do list saved.":
+        assert replies["work_claim"] == "CLM-1001: approve, $420.00 (paid)"
+    else:
+        assert str(replies["write_todos"]).startswith("To-do list not saved: CLM-1001")
     assert run["status"] == "finished"
-    assert statuses(client)["CLM-1001"] == "decided"
+    assert run["todos"] == [item]
 
 
 def test_two_todo_writes_together_store_one_list(client):
@@ -411,6 +453,7 @@ def test_spent_budget_with_nothing_missed_finishes(client):
     def messages():
         yield work("CLM-1001")
         advance(client, 60)
+        yield todos(("CLM-1001", "completed"))
         yield finish("One decided.")
         yield DONE
 
@@ -475,7 +518,16 @@ def patch_queue(monkeypatch, messages, claims=always_decides):
 
 
 def test_cli_cap_and_summary(client, monkeypatch, capsys):
-    patch_queue(monkeypatch, [work("CLM-1001"), work("CLM-1002"), finish("Two."), DONE])
+    patch_queue(
+        monkeypatch,
+        [
+            work("CLM-1001"),
+            work("CLM-1002"),
+            todos(("CLM-1001", "completed"), ("CLM-1002", "completed")),
+            finish("Two."),
+            DONE,
+        ],
+    )
     assert cli.main(["--max", "2"]) == 0
     out = capsys.readouterr().out
     assert "CLM-1002: approve, $420.00 (paid)" in out
@@ -645,3 +697,65 @@ def test_every_claim_can_fail_once_and_be_retried_within_the_call_limit(client):
     run = run_queue(client, 5, messages(), fails_first)
     assert run["status"] == "finished"
     assert run["counts"]["decided"] == 5
+
+
+def test_the_implicit_cap_counts_claims_freed_from_a_stale_run(client, monkeypatch):
+    open_run(client, 1)
+    client.post("/api/claims/CLM-1001/start", json={"thread_id": "t", "run_id": RUN})
+    advance(client, 20)
+    caps = []
+
+    def queue_run(max_claims, run_id, report):
+        caps.append(max_claims)
+        return client.post(
+            f"/api/runs/{run_id}/interrupt", json={"summary": "Test"}
+        ).json()
+
+    monkeypatch.setattr(cli, "run_queue", queue_run)
+    cli.main([])
+    assert caps == [25]
+
+
+def test_a_failed_cleanup_does_not_hide_ctrl_c(client, monkeypatch, capsys):
+    def interrupted(max_claims, run_id, report):
+        raise KeyboardInterrupt
+
+    def transport(request):
+        if request.url.path.endswith("/interrupt"):
+            raise httpx.ConnectError("backend down", request=request)
+        response = client.request(
+            request.method,
+            str(request.url),
+            headers=dict(request.headers),
+            content=request.content,
+        )
+        return httpx.Response(response.status_code, content=response.content)
+
+    monkeypatch.setattr(cli, "run_queue", interrupted)
+    monkeypatch.setattr(
+        api,
+        "backend",
+        lambda: httpx.Client(
+            base_url="http://testserver", transport=httpx.MockTransport(transport)
+        ),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["--max", "1"])
+    assert "Could not interrupt the run" in capsys.readouterr().err
+    client.post(
+        f"/api/runs/{client.get('/api/runs/current').json()['run_id']}/interrupt",
+        json={"summary": "Test cleanup"},
+    )
+
+
+def test_a_refusal_without_a_json_body_is_an_http_error():
+    def transport(request):
+        return httpx.Response(404, text="<html>Not here</html>")
+
+    with (
+        httpx.Client(
+            base_url="http://testserver", transport=httpx.MockTransport(transport)
+        ) as proxy,
+        pytest.raises(httpx.HTTPStatusError),
+    ):
+        api.get(proxy, "/api/runs/x")

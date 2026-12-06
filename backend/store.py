@@ -151,10 +151,44 @@ JOIN plans ON plans.plan_id = policies.plan_id
 LEFT JOIN decisions ON decisions.claim_id = claims.claim_id
 WHERE claims.claim_id = ?
 """
+EARLIER_CLAIMS_QUERY = """
+SELECT claims.payload, claims.queue_position, decisions.outcome,
+       payments.amount_cents AS paid
+FROM claims
+LEFT JOIN decisions USING (claim_id)
+LEFT JOIN payments USING (claim_id)
+WHERE claims.customer_id = ? AND claims.claim_id != ?
+ORDER BY claims.queue_position
+"""
+HISTORY_OUTCOMES = {"approve": "approved", "decline": "declined", "refer": "referred"}
 SIGN_OFF_QUERY = """
 SELECT sign_offs.handler_id, handlers.name AS handler_name, sign_offs.signed_at
 FROM sign_offs JOIN handlers USING (handler_id) WHERE sign_offs.claim_id = ?
 """
+
+
+def _earlier_claims(connection: sqlite3.Connection, row: sqlite3.Row) -> list[dict]:
+    """Describe the customer's claims in the queue filed before this one."""
+    filed = (json.loads(row["payload"])["submitted_on"], row["queue_position"])
+    history = []
+    for other in connection.execute(
+        EARLIER_CLAIMS_QUERY, (row["customer_id"], row["claim_id"])
+    ):
+        claim = json.loads(other["payload"])
+        if (claim["submitted_on"], other["queue_position"]) >= filed:
+            continue
+        history.append(
+            {
+                "claim_id": claim["claim_id"],
+                "filed_on": claim["submitted_on"],
+                "incident_date": claim["incident_date"],
+                "claim_type": claim["claim_type"],
+                "summary": claim["summary"],
+                "outcome": HISTORY_OUTCOMES.get(other["outcome"], "open"),
+                "amount_paid_cents": other["paid"] or 0,
+            }
+        )
+    return history
 
 
 class MissingRecord(Exception):
@@ -365,6 +399,7 @@ class Store:
         if row is None:
             raise MissingRecord("Claim not found")
         policy = json.loads(row["policy"])
+        customer = json.loads(row["customer"])
         add_ons = {
             item["add_on_id"]: json.loads(item["payload"])
             for item in connection.execute("SELECT add_on_id, payload FROM add_ons")
@@ -387,7 +422,13 @@ class Store:
                 "outcome": row["outcome"],
                 "failed_attempts": row["failed_attempts"],
                 "run_id": row["run_id"],
-                "customer": json.loads(row["customer"]),
+                "customer": {
+                    **customer,
+                    "previous_claims": [
+                        *customer["previous_claims"],
+                        *_earlier_claims(connection, row),
+                    ],
+                },
                 "policy": policy,
                 "plan": json.loads(row["plan"]),
                 "add_ons": [add_ons[key] for key in policy["add_ons"]],

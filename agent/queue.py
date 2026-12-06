@@ -53,7 +53,7 @@ class TodoItem(BaseModel):
 
 
 class RunCheck(AgentMiddleware):
-    """Stop the queue agent once its run has ended or its budget is spent."""
+    """Stop the queue agent once its run ends, or its budget is spent with work left."""
 
     def __init__(self, client: httpx.Client, run_id: str) -> None:
         super().__init__()
@@ -65,7 +65,7 @@ class RunCheck(AgentMiddleware):
         run = api.get(self.client, f"/api/runs/{self.run_id}")
         if run["status"] != "running":
             raise RunEnded(f"the run is {run['status']}")
-        if run["budget_spent"]:
+        if run["budget_spent"] and run["missed"]:
             raise RunEnded("run budget spent")
 
 

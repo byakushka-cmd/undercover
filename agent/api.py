@@ -30,6 +30,22 @@ def backend() -> httpx.Client:
     return httpx.Client(base_url=url, timeout=BACKEND_TIMEOUT)
 
 
+def _refusal(response: httpx.Response) -> Refused | None:
+    """Read the backend's refusal, or None when the body isn't one, as from a proxy."""
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or "detail" not in data:
+        return None
+    detail = data["detail"]
+    return Refused(
+        response.status_code,
+        data.get("code", "invalid_input"),
+        detail if isinstance(detail, str) else response.text,
+    )
+
+
 def _send(
     client: httpx.Client, method: str, path: str, body: Any, *, retry: bool
 ) -> Any:
@@ -39,14 +55,9 @@ def _send(
         if not retry:
             raise
         response = client.request(method, path, json=body)
-    if response.status_code in REFUSALS:
-        data = response.json()
-        detail = data["detail"]
-        raise Refused(
-            response.status_code,
-            data.get("code", "invalid_input"),
-            detail if isinstance(detail, str) else response.text,
-        )
+    refused = _refusal(response) if response.status_code in REFUSALS else None
+    if refused is not None:
+        raise refused
     return response.raise_for_status().json()
 
 
@@ -63,6 +74,15 @@ def post(client: httpx.Client, path: str, body: Any, *, retry: bool = False) -> 
 def put(client: httpx.Client, path: str, body: Any) -> Any:
     """Replace a resource; replacing it again has the same effect."""
     return _send(client, "PUT", path, body, retry=True)
+
+
+def recover_stale_runs(client: httpx.Client) -> None:
+    """Read the current run, which makes the backend interrupt a silent one."""
+    try:
+        get(client, "/api/runs/current")
+    except Refused as refused:
+        if refused.code != "not_found":
+            raise
 
 
 def waiting_claim_ids(client: httpx.Client) -> list[str]:

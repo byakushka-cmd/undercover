@@ -35,6 +35,14 @@ def clock(client):
     return advance
 
 
+def tick(client, run_id, *claim_ids):
+    todos = [
+        {"claim_id": claim_id, "content": f"Work {claim_id}", "status": "completed"}
+        for claim_id in claim_ids
+    ]
+    client.put(f"/api/runs/{run_id}/todos", json={"todos": todos})
+
+
 def open_run(client, run_id="run-1", max_claims=25, claim_id=None):
     return client.post(
         "/api/runs",
@@ -155,6 +163,7 @@ def test_interrupted_run_cannot_resume(client):
     open_run(client, "run-b", max_claims=1)
     start(client, "CLM-1002", "run-b")
     decide(client, "CLM-1002")
+    tick(client, "run-b", "CLM-1002")
     assert client.post("/api/runs/run-b/finish", json={"summary": "Done"}).is_success
     assert start(client, "CLM-1003", "run-b").status_code == 409
     assert (
@@ -233,8 +242,10 @@ def test_finish_requires_every_claim_dealt_with(client):
     client.put("/api/runs/run-1/todos", json={"todos": todos})
     unfinished = client.post("/api/runs/run-1/finish", json={"summary": "Done"})
     assert unfinished.json()["detail"] == "The to-do list still has unfinished items"
+    worked = {"claim_id": "CLM-1001", "content": "Work CLM-1001", "status": "completed"}
     client.put(
-        "/api/runs/run-1/todos", json={"todos": [{**todos[0], "status": "completed"}]}
+        "/api/runs/run-1/todos",
+        json={"todos": [worked, {**todos[0], "status": "completed"}]},
     )
     finished = client.post("/api/runs/run-1/finish", json={"summary": "Done"}).json()
     assert finished["status"] == "finished"
@@ -417,7 +428,8 @@ def test_todo_items_must_belong_to_the_run(client):
     open_run(client, "run-a", max_claims=1)
     start(client, "CLM-1001", "run-a")
     decide(client, "CLM-1001")
-    client.post("/api/runs/run-a/finish", json={"summary": "Done"})
+    tick(client, "run-a", "CLM-1001")
+    assert client.post("/api/runs/run-a/finish", json={"summary": "Done"}).is_success
     open_run(client, "run-b", max_claims=2)
 
     def write(*items):
@@ -488,3 +500,24 @@ def test_reseed_waits_for_a_run_being_opened(client):
     assert reseed.main() == 1
     thread.join()
     assert run(client, "run-x")["status"] == "running"
+
+
+def test_a_queue_run_finishes_only_with_each_claim_ticked_off(client):
+    open_run(client, max_claims=1)
+    start(client, "CLM-1001")
+    decide(client, "CLM-1001")
+    finish = {"summary": "Done"}
+    unplanned = client.post("/api/runs/run-1/finish", json=finish)
+    assert unplanned.status_code == 409
+    assert unplanned.json() == {
+        "detail": "No finished to-do item for CLM-1001",
+        "code": "run_unfinished",
+    }
+    done = {"claim_id": "CLM-1001", "content": "Work CLM-1001", "status": "completed"}
+    client.put("/api/runs/run-1/todos", json={"todos": [done]})
+    note = {"claim_id": None, "content": "Summarize", "status": "completed"}
+    client.put("/api/runs/run-1/todos", json={"todos": [note]})
+    erased = client.post("/api/runs/run-1/finish", json=finish)
+    assert erased.json()["detail"] == "No finished to-do item for CLM-1001"
+    client.put("/api/runs/run-1/todos", json={"todos": [done, note]})
+    assert client.post("/api/runs/run-1/finish", json=finish).status_code == 200
