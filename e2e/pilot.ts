@@ -85,6 +85,7 @@ async function startBackend(uv: string, path: string, port = 0) {
 interface Pilot {
   origin: string;
   run: (claimId: string, gate?: string) => Promise<void>;
+  runQueue: (max: number, gate?: string) => Promise<void>;
   restart: () => Promise<void>;
   gate: () => { path: string; release: () => Promise<void> };
 }
@@ -110,22 +111,29 @@ export const test = base.extend<{ pilot: Pilot }>({
         const address = vite.httpServer?.address();
         if (!address || typeof address === "string")
           throw new Error("Vite did not bind a port");
-        await use({
-          origin: `http://127.0.0.1:${String(address.port)}`,
-          run: async (claimId, gate) => {
-            const args = [
-              "run",
-              "--no-sync",
-              "-m",
-              "agent.tests.browser_agent",
-              claimId,
-            ];
-            if (gate) args.push("--gate", gate);
-            await exec(uv, args, {
+        const agent = async (args: string[]) => {
+          await exec(
+            uv,
+            ["run", "--no-sync", "-m", "agent.tests.browser_agent", ...args],
+            {
               env: { ...process.env, UNDERCOVER_API: backend.origin },
               timeout: 35_000,
               windowsHide: true,
-            });
+            },
+          );
+        };
+        await use({
+          origin: `http://127.0.0.1:${String(address.port)}`,
+          run: async (claimId, gate) => {
+            await agent([claimId, ...(gate ? ["--gate", gate] : [])]);
+          },
+          runQueue: async (max, gate) => {
+            await agent([
+              "--queue",
+              "--max",
+              String(max),
+              ...(gate ? ["--gate", gate] : []),
+            ]);
           },
           restart: async () => {
             const port = Number(new URL(backend.origin).port);

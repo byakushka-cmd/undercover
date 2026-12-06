@@ -375,21 +375,21 @@ Prove that the harness works in the browser and on the real default model, say p
 
 ### Success criteria
 
-- [ ] `npm run e2e` passes the pilot's five tests, with only label changes, and the new harness test. That test does the following:
+- [x] `npm run e2e` passes the pilot's five tests, with only label changes, and the new harness test. That test does the following:
   - A run capped at 2 pauses with its to-do list visible, then ticks off both claims.
   - One claim page shows a manual section read.
   - The finished panel shows the counts, and the other 23 claims stay **Waiting**.
-- [ ] **Live:** `uv run -m backend.reseed`, then `uv run -m agent --max 5` on `deepseek/deepseek-v4.1-flash`, works five claims with no help and prints five result lines and a summary. Afterwards:
+- [x] **Live:** `uv run -m backend.reseed`, then `uv run -m agent --max 5` on `deepseek/deepseek-v4.1-flash`, works five claims with no help and prints five result lines and a summary. Afterwards:
   - `GET /api/claims` shows 5 claims out of **Waiting**, 20 still **Waiting** and none **In progress**.
   - The run is `finished`, and its counts match those five claims.
-- [ ] **Live, in the browser** (Playwright MCP): the to-do list fills in and is ticked off during the run. Each of the five claim pages shows its steps, including the read of the wording section it cites.
-- [ ] **Regression review:** a review of `git diff` against `chana_Blinder/day_3` on every test file in the regression table confirms that no assertion was removed or loosened beyond the changes that table allows.
-- [ ] **Docs:**
+- [x] **Live, in the browser** (Playwright MCP): the to-do list fills in and is ticked off during the run. Each of the five claim pages shows its steps, including the read of the wording section it cites.
+- [x] **Regression review:** a review of `git diff` against `chana_Blinder/day_3` on every test file in the regression table confirms that no assertion was removed or loosened beyond the changes that table allows.
+- [x] **Docs:**
   - `docs/TECH_STACK.md` names the new default model, the two agents, the `run_id` on the entry point, and the timeouts and limits.
   - `docs/STATUS.md` covers the reseed and when it is refused, the three agent commands, Ctrl-C, and the run on the dashboard.
   - `docs/SPEC.md` matches the product.
-- [ ] `npm run check` passes ruff, pyright, pytest, ESLint, Prettier, tsc, vitest and Playwright, with both coverage thresholds at 80% or above.
-- [ ] The final report covers the results and any unchecked criterion. It also states what is still unproven:
+- [x] `npm run check` passes ruff, pyright, pytest, ESLint, Prettier, tsc, vitest and Playwright, with both coverage thresholds at 80% or above.
+- [x] The final report covers the results and any unchecked criterion. It also states what is still unproven:
   - whether the decisions are accurate
   - whether the real model chooses the right sections
   - recovery from real provider failures, which only the stubs test

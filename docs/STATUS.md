@@ -1,6 +1,6 @@
 # Status
 
-The UnderCover claims pilot is implemented. A fresh SQLite database starts with 25 waiting claims. The dashboard shows claim evidence, decisions and citations, agent activity, and read-only instructions.
+The UnderCover claims pilot and the agent's harness are implemented. A fresh SQLite database starts with 25 waiting claims. The dashboard shows claim evidence, decisions and citations, agent activity, and read-only instructions.
 
 ## Run locally
 
@@ -14,24 +14,29 @@ npm run dev
 
 Open the dashboard at `http://localhost:5173`. The FastAPI operations are documented at `http://127.0.0.1:8000/docs`. SQLite defaults to `undercover.sqlite3` in the repo root. Set the `UNDERCOVER_DB` environment variable before starting the backend to use a different file.
 
-## Harness build in progress
+## The harness
 
-The harness from `docs/PLAN_HARNESS.md` is being built on `chana_Blinder/day_5`. Phase 1 is done: the backend records runs of the agent with a cap, a time budget and a to-do list, recovers a run that went silent, counts failed attempts and leaves a claim that fails twice for a handler (status `needs_handler`).
+The harness from `docs/PLAN_HARNESS.md` is built on `chana_Blinder/day_5`.
 
-- `uv run -m backend.reseed` rebuilds the database from `data/`. It refuses while a run is still running. A database from the pilot is refused at startup until it is reseeded.
-- Phase 2 is done: the policy wording and the claims manual are served by section (`GET /api/documents/{document}/sections`). The agent reads a claim, searches and reads sections only through recorded operations on the claim it holds, and a decision needs the claim and the cited wording section read by the same thread. The instructions page shows the instructions for running the queue and for working a claim.
-- Phase 3 is done: the claim agent `run(claim_id, thread_id, run_id)` starts from the claim ID alone and uses five tools: `get_claim`, `list_sections`, `search_documents`, `read_section` and `record_decision`. It runs on `deepseek/deepseek-v4.1-flash` with low reasoning effort by default, with a 90-second timeout, 2 retries, a 5-minute budget for each attempt and a limit of 20 model calls. A failed attempt releases the claim with its reason.
-- Phase 4 is done: `uv run -m agent` runs the queue agent, which plans a to-do list, hands each claim to a fresh claim agent, retries failures and finishes with a summary; `--max N` caps the run; `uv run -m agent CLM-1001` works only that claim, at most twice. Ctrl-C interrupts the run and returns its claim to the queue.
-- Phase 5 is done: the queue page shows the current run, its to-do list, its summary and its counts, updated each second. "Left for a handler" is a status in the queue. The claim page shows each read and failure with its detail.
+- **Runs:** every agent run is recorded with its cap, time budget, to-do list, summary and counts. One run goes at a time; a run silent for 15 minutes is interrupted. A claim that fails twice is left for a handler (status `needs_handler`).
+- **Documents:** the policy wording and the claims manual are served by section. The agent reads a claim, searches and reads sections only through recorded operations on the claim it holds, and a decision needs the claim and the cited wording section read by the same thread.
+- **Dashboard:** the queue page shows the current run, its to-do list, summary and counts, updated each second. The claim page shows each read and failure with its detail. The instructions page shows the instructions for running the queue and for working a claim.
+
+### Reseed
+
+`uv run -m backend.reseed` rebuilds the database from `data/`. It refuses while a run is still running. A database from the pilot is refused at startup until it is reseeded.
 
 ## Run the UnderCover Agent
 
-Set `OPENROUTER_API_KEY` in the repo root's `.env`. The default is `openai/gpt-6-luna` with low reasoning effort. Set `MODEL_NAME` in `.env` to use another model, such as `openrouter/free`.
+Set `OPENROUTER_API_KEY` in the repo root's `.env`. The default is `deepseek/deepseek-v4.1-flash` with low reasoning effort. Set `MODEL_NAME` in `.env` to use another model, such as `openrouter/free`.
 
 Run these commands from a second terminal while the app is up.
 
-- `uv run -m agent CLM-1001` works one claim.
-- `uv run -m agent` works all waiting claims in queue order.
+- `uv run -m agent` runs the queue agent over every waiting claim: it plans a to-do list, hands each claim to a fresh claim agent, retries failures and finishes with a summary.
+- `uv run -m agent --max 5` caps the run at five claims.
+- `uv run -m agent CLM-1001` works only that claim, at most twice. It never touches another claim, even when that one is refused.
+
+Ctrl-C interrupts the run and returns its claim to the queue. The command exits with 1 when a claim failed, was left for a handler, or the run did not finish.
 
 The queue reports Approved, Declined or Referred after a decision is complete. An approval over $1,000 appears as Waiting for sign-off. Open the claim, choose an eligible handler, and select **Sign off and pay**. If payment fails after sign-off, the saved approval and sign-off stay visible and **Retry simulated payment** is available. All payments are simulated and recorded in SQLite.
 
@@ -42,3 +47,5 @@ The queue reports Approved, Declined or Referred after a decision is complete. A
 - For a browser walkthrough through an MCP client, use `npx -y @playwright/mcp@latest --headless` as the Playwright MCP server command.
 
 The pilot verification passed on macOS with 34 Python tests, 15 Vitest tests and 5 Playwright tests. Coverage was 97.71% for Python and 96.72% for TypeScript statements. The Playwright MCP walkthrough also verified live activity, completed outcomes, and sign-off with payment recovery.
+
+The harness verification passed on macOS with 100 Python tests, 21 Vitest tests and 6 Playwright tests. Coverage was 98% for Python and 97.45% for TypeScript statements. A live run, `uv run -m agent --max 5` on the default model after a reseed, decided five claims with no help: four paid and one waiting for sign-off, with the cited wording section read for each. The Playwright MCP walkthrough watched its to-do list tick off.
