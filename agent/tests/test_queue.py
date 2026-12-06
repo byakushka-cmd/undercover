@@ -1,0 +1,557 @@
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+
+from agent import __main__ as cli
+from agent import main, queue
+from agent.tests.stubs import ask, call, decides, fails, queue_model
+from backend.main import app
+
+RUN = "run-1"
+
+
+@pytest.fixture
+def client(monkeypatch, tmp_path):
+    monkeypatch.setenv("UNDERCOVER_DB", str(tmp_path / "queue.sqlite3"))
+    with TestClient(app) as client:
+
+        def transport(request):
+            response = client.request(
+                request.method,
+                str(request.url),
+                headers=dict(request.headers),
+                content=request.content,
+            )
+            return httpx.Response(response.status_code, content=response.content)
+
+        monkeypatch.setattr(
+            main,
+            "backend",
+            lambda: httpx.Client(
+                base_url="http://testserver", transport=httpx.MockTransport(transport)
+            ),
+        )
+        yield client
+        assert_one_decision_and_payment(client)
+
+
+def open_run(client, max_claims, claim_id=None):
+    response = client.post(
+        "/api/runs",
+        json={"run_id": RUN, "max_claims": max_claims, "claim_id": claim_id},
+    )
+    assert response.status_code == 201
+
+
+def work(claim_id):
+    return ask(call("work_claim", claim_id=claim_id))
+
+
+def todos(*items):
+    return ask(
+        call(
+            "write_todos",
+            todos=[
+                {"claim_id": claim_id, "content": f"Work {claim_id}", "status": status}
+                for claim_id, status in items
+            ],
+        )
+    )
+
+
+def finish(summary="Done."):
+    return ask(call("finish_run", summary=summary))
+
+
+DONE = AIMessage(content="Finished.")
+
+
+def always_decides(claim_id, attempt):
+    return decides()
+
+
+def run_queue(client, max_claims, messages, claims=always_decides, lines=None):
+    open_run(client, max_claims)
+    models = queue.Models(queue_model(messages), claims)
+    say = lines.append if lines is not None else print
+    return queue.run_queue(max_claims, RUN, models, say)
+
+
+def statuses(client):
+    return {
+        claim["claim_id"]: claim["status"] for claim in client.get("/api/claims").json()
+    }
+
+
+def assert_one_decision_and_payment(client):
+    with client.app.state.store.connect() as connection:
+        for table in ("decisions", "payments"):
+            rows = connection.execute(
+                f"SELECT claim_id, COUNT(*) FROM {table} GROUP BY claim_id"  # noqa: S608
+            ).fetchall()
+            assert all(row[1] == 1 for row in rows)
+
+
+def test_todo_list_is_stored_and_the_agent_chooses_the_order(client):
+    snapshots = []
+
+    def claims(claim_id, attempt):
+        snapshots.append(client.get("/api/runs/current").json()["todos"])
+        return decides()
+
+    run = run_queue(
+        client,
+        2,
+        [
+            ask(call("list_waiting_claims")),
+            todos(("CLM-1010", "pending"), ("CLM-1002", "pending")),
+            todos(("CLM-1010", "in_progress"), ("CLM-1002", "pending")),
+            work("CLM-1010"),
+            todos(("CLM-1010", "completed"), ("CLM-1002", "in_progress")),
+            work("CLM-1002"),
+            todos(("CLM-1010", "completed"), ("CLM-1002", "completed")),
+            finish("Two claims decided."),
+            DONE,
+        ],
+        claims,
+    )
+    assert run["status"] == "finished"
+    assert run["summary"] == "Two claims decided."
+    assert [todo["status"] for todo in snapshots[0]] == ["in_progress", "pending"]
+    assert [todo["status"] for todo in snapshots[1]] == ["completed", "in_progress"]
+    assert [todo["status"] for todo in run["todos"]] == ["completed", "completed"]
+    decided = {
+        claim_id: client.get(f"/api/claims/{claim_id}").json()["decision"]["decided_at"]
+        for claim_id in ("CLM-1010", "CLM-1002")
+    }
+    assert decided["CLM-1010"] < decided["CLM-1002"]
+
+
+def test_false_todo_items_are_refused(client):
+    model = queue_model(
+        [
+            todos(("CLM-1001", "completed")),
+            work("CLM-1001"),
+            todos(("CLM-1001", "left_for_handler")),
+            todos(("CLM-1001", "completed")),
+            finish(),
+            DONE,
+        ]
+    )
+    open_run(client, 1)
+    run = queue.run_queue(1, RUN, queue.Models(model, always_decides), print)
+    assert "CLM-1001 can't be completed: it is waiting" in model.observed[1][-1].text
+    assert "can't be left_for_handler" in model.observed[3][-1].text
+    assert run["status"] == "finished"
+    assert run["todos"][0]["status"] == "completed"
+
+
+def test_cap_stops_new_claims(client):
+    lines = []
+    run = run_queue(
+        client,
+        2,
+        [work("CLM-1001"), work("CLM-1002"), work("CLM-1003"), finish(), DONE],
+        lines=lines,
+    )
+    assert lines[2] == "CLM-1003: not started, the run has reached its cap"
+    assert run["status"] == "finished"
+    assert run["claim_ids"] == ["CLM-1001", "CLM-1002"]
+    assert list(statuses(client).values()).count("waiting") == 23
+
+
+def test_cap_of_one(client):
+    run = run_queue(client, 1, [work("CLM-1001"), finish(), DONE])
+    assert run["claim_ids"] == ["CLM-1001"]
+    assert list(statuses(client).values()).count("waiting") == 24
+
+
+def test_cap_above_the_queue_works_every_claim(client):
+    ids = [f"CLM-{number}" for number in range(1001, 1026)]
+    run = run_queue(client, 30, [*(work(claim_id) for claim_id in ids), finish(), DONE])
+    assert run["status"] == "finished"
+    assert run["counts"]["worked"] == 25
+    assert "waiting" not in statuses(client).values()
+    assert_one_decision_and_payment(client)
+
+
+def test_refusals_use_no_slot_and_count_no_failure(client):
+    with client.app.state.store.connect(write=True) as connection:
+        for claim_id, status in [
+            ("CLM-1001", "decided"),
+            ("CLM-1002", "waiting_for_sign_off"),
+            ("CLM-1003", "needs_handler"),
+        ]:
+            connection.execute(
+                "UPDATE claims SET status = ? WHERE claim_id = ?", (status, claim_id)
+            )
+    lines = []
+    run = run_queue(
+        client,
+        1,
+        [
+            work("CLM-1001"),
+            work("CLM-1002"),
+            work("CLM-1003"),
+            work("CLM-9999"),
+            work("CLM-1004"),
+            finish(),
+            DONE,
+        ],
+        lines=lines,
+    )
+    assert lines[:4] == [
+        "CLM-1001: not started, the claim is decided",
+        "CLM-1002: not started, the claim is waiting for sign off",
+        "CLM-1003: not started, the claim is needs handler",
+        "CLM-9999: not started, claim not found",
+    ]
+    assert run["claim_ids"] == ["CLM-1004"]
+    assert {claim["failed_attempts"] for claim in client.get("/api/claims").json()} == {
+        0
+    }
+
+
+def test_failed_claim_is_retried_without_a_second_slot(client):
+    def claims(claim_id, attempt):
+        return fails() if (claim_id, attempt) == ("CLM-1001", 1) else decides()
+
+    lines = []
+    run = run_queue(
+        client,
+        2,
+        [work("CLM-1001"), work("CLM-1002"), work("CLM-1001"), finish(), DONE],
+        claims,
+        lines,
+    )
+    assert lines == [
+        "CLM-1001: failed (model unavailable), back in the queue",
+        "CLM-1002: approve, $420.00 (paid)",
+        "CLM-1001: approve, $420.00 (paid)",
+    ]
+    assert run["status"] == "finished"
+    assert run["claim_ids"] == ["CLM-1001", "CLM-1002"]
+    assert_one_decision_and_payment(client)
+
+
+def test_two_failures_leave_the_claim_for_a_handler(client):
+    lines = []
+    run = run_queue(
+        client,
+        1,
+        [
+            work("CLM-1001"),
+            work("CLM-1001"),
+            todos(("CLM-1001", "left_for_handler")),
+            finish(),
+            DONE,
+        ],
+        lambda claim_id, attempt: fails(),
+        lines,
+    )
+    assert lines[1] == "CLM-1001: failed (model unavailable), left for a handler"
+    assert statuses(client)["CLM-1001"] == "needs_handler"
+    assert run["status"] == "finished"
+    assert run["counts"]["left_for_handler"] == 1
+
+
+def test_finishing_early_is_refused_and_stopping_is_sent_back(client):
+    model = queue_model(
+        [
+            work("CLM-1001"),
+            finish("Too early."),
+            AIMessage(content="I am done."),
+            work("CLM-1002"),
+            finish("Two decided."),
+            DONE,
+        ]
+    )
+    open_run(client, 2)
+    run = queue.run_queue(2, RUN, queue.Models(model, always_decides), print)
+    refused = model.observed[2][-1].text
+    assert refused.startswith("Not finished: Claims still to work: CLM-1002")
+    assert "The run is not finished" in model.observed[3][-1].text
+    assert run["status"] == "finished"
+    assert run["summary"] == "Two decided."
+
+
+def test_a_model_that_keeps_stopping_is_interrupted_with_a_true_summary(client):
+    def stopping():
+        while True:
+            yield AIMessage(content="Nothing to do.")
+
+    model = queue_model(stopping())
+    open_run(client, 1)
+    run = queue.run_queue(1, RUN, queue.Models(model, always_decides), print)
+    assert len(model.observed) == queue.queue_call_limit(1)
+    assert run["status"] == "interrupted"
+    assert run["summary"].startswith(
+        "The agent stopped before finishing the run: model call limit reached."
+    )
+    assert "CLM-1001" in run["summary"]
+    assert run["counts"]["worked"] == 0
+    assert "CLM-1001" in run["counts"]["not_reached"]
+    assert "in_progress" not in statuses(client).values()
+
+
+def test_parallel_work_calls_respect_the_cap(client):
+    lines = []
+    run = run_queue(
+        client,
+        1,
+        [
+            ask(
+                call("work_claim", claim_id="CLM-1001"),
+                call("work_claim", claim_id="CLM-1002"),
+            ),
+            finish(),
+            DONE,
+        ],
+        lines=lines,
+    )
+    assert len(run["claim_ids"]) == 1
+    assert (
+        sum("not started, the run has reached its cap" in line for line in lines) == 1
+    )
+
+
+def test_work_and_finish_together_never_finish_early(client):
+    run = run_queue(
+        client,
+        2,
+        [
+            ask(
+                call("work_claim", claim_id="CLM-1001"), call("finish_run", summary="x")
+            ),
+            work("CLM-1002"),
+            finish("Two decided."),
+            DONE,
+        ],
+    )
+    assert run["status"] == "finished"
+    assert run["summary"] == "Two decided."
+    assert run["counts"]["worked"] == 2
+
+
+def test_todos_and_work_together_never_store_a_false_item(client):
+    item = {"claim_id": "CLM-1001", "content": "Work CLM-1001", "status": "completed"}
+    run = run_queue(
+        client,
+        1,
+        [
+            ask(
+                call("write_todos", todos=[item]),
+                call("work_claim", claim_id="CLM-1001"),
+            ),
+            todos(("CLM-1001", "completed")),
+            finish(),
+            DONE,
+        ],
+    )
+    assert run["status"] == "finished"
+    assert statuses(client)["CLM-1001"] == "decided"
+
+
+def test_two_todo_writes_together_store_one_list(client):
+    first = [{"claim_id": None, "content": "First", "status": "completed"}]
+    second = [{"claim_id": None, "content": "Second", "status": "completed"}]
+    snapshot = []
+
+    def claims(claim_id, attempt):
+        snapshot.append(client.get("/api/runs/current").json()["todos"])
+        return decides()
+
+    run_queue(
+        client,
+        1,
+        [
+            ask(call("write_todos", todos=first), call("write_todos", todos=second)),
+            work("CLM-1001"),
+            finish(),
+            DONE,
+        ],
+        claims,
+    )
+    assert snapshot[0] in (first, second)
+
+
+def advance(client, minutes):
+    later = datetime.now(UTC) + timedelta(minutes=minutes)
+    client.app.state.store.now = lambda: later
+
+
+def test_spent_budget_interrupts_a_run_with_claims_missed(client):
+    def messages():
+        yield work("CLM-1001")
+        advance(client, 60)
+        yield work("CLM-1002")
+        yield finish()
+
+    lines = []
+    run = run_queue(client, 2, messages(), lines=lines)
+    assert run["status"] == "interrupted"
+    assert "run budget spent" in run["summary"]
+    assert "CLM-1002" in run["counts"]["not_reached"]
+    assert run["counts"]["worked"] == 1
+    assert lines == ["CLM-1001: approve, $420.00 (paid)"]
+
+
+def test_spent_budget_with_nothing_missed_finishes(client):
+    def messages():
+        yield work("CLM-1001")
+        advance(client, 60)
+        yield finish("One decided.")
+        yield DONE
+
+    run = run_queue(client, 1, messages())
+    assert run["status"] == "finished"
+    assert run["summary"] == "One decided."
+
+
+def test_recovered_run_cannot_resume(client):
+    def claims(claim_id, attempt):
+        def messages():
+            yield ask(call("get_claim"))
+            advance(client, 16)
+            client.post(
+                "/api/runs",
+                json={"run_id": "run-2", "max_claims": 1, "claim_id": "CLM-1025"},
+            )
+            yield ask(call("read_section", document="policy_wording", number=3))
+            yield ask(
+                call(
+                    "record_decision",
+                    **{
+                        "outcome": "approve",
+                        "payout_cents": 42000,
+                        "reason_sentences": ["Covered.", "Documented."],
+                        "policy_section": 3,
+                    },
+                )
+            )
+
+        model = decides()
+        model.messages = messages()
+        return model
+
+    run = run_queue(
+        client, 2, [work("CLM-1001"), work("CLM-1002"), finish(), DONE], claims
+    )
+    assert run["status"] == "interrupted"
+    saved = client.get("/api/claims/CLM-1001").json()
+    assert saved["status"] == "waiting"
+    assert saved["failed_attempts"] == 0
+    assert saved["decision"] is None
+    assert client.get("/api/claims/CLM-1002").json()["activity"] == []
+    item = [{"claim_id": None, "content": "Late", "status": "completed"}]
+    assert client.put(f"/api/runs/{RUN}/todos", json={"todos": item}).status_code == 409
+    assert (
+        client.post(f"/api/runs/{RUN}/finish", json={"summary": "x"}).status_code == 409
+    )
+    late = {"run_id": RUN, "thread_id": "late"}
+    assert client.post("/api/claims/CLM-1002/start", json=late).status_code == 409
+
+
+def patch_queue(monkeypatch, messages, claims=always_decides):
+    models = queue.Models(queue_model(messages), claims)
+    monkeypatch.setattr(
+        cli,
+        "run_queue",
+        lambda max_claims, run_id, say: queue.run_queue(
+            max_claims, run_id, models, say
+        ),
+    )
+
+
+def test_cli_cap_and_summary(client, monkeypatch, capsys):
+    patch_queue(monkeypatch, [work("CLM-1001"), work("CLM-1002"), finish("Two."), DONE])
+    assert cli.main(["--max", "2"]) == 0
+    out = capsys.readouterr().out
+    assert "CLM-1002: approve, $420.00 (paid)" in out
+    assert "Run finished: Two." in out
+    assert "Worked 2: 2 decided" in out
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["--max", "0"])
+    assert stopped.value.code == 2
+
+
+def test_ctrl_c_interrupts_the_run_without_counting_a_failure(client, monkeypatch):
+    def claims(claim_id, attempt):
+        def messages():
+            yield ask(call("get_claim"))
+            raise KeyboardInterrupt
+
+        model = decides()
+        model.messages = messages()
+        return model
+
+    patch_queue(monkeypatch, [work("CLM-1001")], claims)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["--max", "1"])
+    run = client.get("/api/runs/current").json()
+    assert run["status"] == "interrupted"
+    saved = client.get("/api/claims/CLM-1001").json()
+    assert saved["status"] == "waiting"
+    assert saved["failed_attempts"] == 0
+
+
+def test_cli_one_claim_retries_once(client, monkeypatch, capsys):
+    models = iter([fails(), decides()])
+    monkeypatch.setattr(main, "model", lambda: next(models))
+    assert cli.main(["CLM-1001"]) == 0
+    captured = capsys.readouterr()
+    assert "CLM-1001: failed (model unavailable), retrying" in captured.err
+    assert "CLM-1001: approve, $420.00 (paid)" in captured.out
+    assert statuses(client)["CLM-1001"] == "decided"
+    assert client.get("/api/runs/current").json()["status"] == "finished"
+
+
+def untouched(client, claim_id="CLM-1001"):
+    return all(
+        claim["status"] == "waiting" and claim["run_id"] is None
+        for claim in client.get("/api/claims").json()
+        if claim["claim_id"] != claim_id
+    ) and all(
+        client.get(f"/api/claims/{other}").json()["activity"] == []
+        for other in ("CLM-1002", "CLM-1003")
+    )
+
+
+def test_cli_one_claim_never_touches_other_claims(client, monkeypatch, capsys):
+    assert cli.main(["CLM-9999"]) == 1
+    assert "CLM-9999: claim not found" in capsys.readouterr().err
+    assert client.get("/api/runs/current").status_code == 404
+
+    monkeypatch.setattr(main, "model", fails)
+    assert cli.main(["CLM-1001"]) == 1
+    assert "left for a handler" in capsys.readouterr().err
+    assert statuses(client)["CLM-1001"] == "needs_handler"
+    assert untouched(client)
+
+    assert cli.main(["CLM-1001"]) == 1
+    assert (
+        "CLM-1001: not started, the claim is needs handler" in capsys.readouterr().err
+    )
+    assert untouched(client)
+
+
+def test_cli_one_claim_already_decided(client, monkeypatch, capsys):
+    monkeypatch.setattr(main, "model", decides)
+    assert cli.main(["CLM-1001"]) == 0
+    capsys.readouterr()
+    assert cli.main(["CLM-1001"]) == 1
+    assert "not started, the claim is decided" in capsys.readouterr().err
+    assert untouched(client)
+
+
+def test_cli_empty_queue_and_second_run(client, capsys):
+    open_run(client, 1)
+    assert cli.main(["CLM-1002"]) == 1
+    assert "still running" in capsys.readouterr().err
+    with client.app.state.store.connect(write=True) as connection:
+        connection.execute("UPDATE claims SET status = 'decided'")
+    assert cli.main([]) == 0
+    assert capsys.readouterr().out == "No waiting claims.\n"

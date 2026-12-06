@@ -11,7 +11,8 @@ from langchain_core.messages import AIMessage, BaseMessage
 from pydantic import Field
 
 from agent import __main__ as cli
-from agent import main
+from agent import main, queue
+from agent.tests import stubs
 from backend.main import app
 
 
@@ -213,7 +214,7 @@ def test_cli_only_selected_claim_and_unknown(client, monkeypatch, capsys):
     client.post(f"/api/runs/{RUN}/interrupt", json={"summary": "Test setup"})
     monkeypatch.setattr(main, "model", stub)
     assert cli.main(["CLM-1001"]) == 0
-    assert "CLM-1001: approve, $420.00 (decided)" in capsys.readouterr().out
+    assert "CLM-1001: approve, $420.00 (paid)" in capsys.readouterr().out
     assert client.get("/api/claims/CLM-1002").json()["status"] == "waiting"
     assert cli.main(["unknown"]) == 1
     assert "unknown" in capsys.readouterr().err
@@ -228,17 +229,32 @@ def test_cli_waiting_order_continues_and_reports_empty(client, monkeypatch, caps
         )
     seen = []
 
-    def run(claim_id, thread_id, run_id):
+    def claim_model(claim_id, attempt):
         seen.append(claim_id)
-        if claim_id == "CLM-1002":
-            raise main.RunError("test failure")
-        return main.run(claim_id, thread_id, run_id)
+        if claim_id == "CLM-1002" and attempt == 1:
+            return stubs.fails("test failure")
+        return stubs.decides()
 
-    monkeypatch.setattr(cli, "run", run)
+    work = [
+        stubs.ask(stubs.call("work_claim", claim_id=claim_id))
+        for claim_id in ("CLM-1001", "CLM-1002", "CLM-1003", "CLM-1002")
+    ]
+    finish = stubs.ask(stubs.call("finish_run", summary="Three claims decided."))
+    models = queue.Models(
+        stubs.queue_model([*work, finish, AIMessage(content="Done.")]), claim_model
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_queue",
+        lambda max_claims, run_id, say: queue.run_queue(
+            max_claims, run_id, models, say
+        ),
+    )
     assert cli.main([]) == 1
-    assert seen == ["CLM-1001", "CLM-1002", "CLM-1003"]
-    assert "CLM-1002: test failure" in capsys.readouterr().err
-    monkeypatch.setattr(cli, "run", main.run)
+    assert seen == ["CLM-1001", "CLM-1002", "CLM-1003", "CLM-1002"]
+    assert "CLM-1002: failed (test failure), back in the queue" in (
+        capsys.readouterr().err
+    )
     assert cli.main([]) == 0
     capsys.readouterr()
     assert cli.main([]) == 0

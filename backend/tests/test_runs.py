@@ -226,7 +226,7 @@ def test_finish_requires_every_claim_dealt_with(client):
     busy = client.post("/api/runs/run-1/finish", json={"summary": "Done"})
     assert busy.json()["detail"] == "A claim of this run is still in progress"
     decide(client, "CLM-1001")
-    todos = [{"claim_id": "CLM-1001", "content": "Work CLM-1001", "status": "pending"}]
+    todos = [{"claim_id": None, "content": "Write the summary", "status": "pending"}]
     client.put("/api/runs/run-1/todos", json={"todos": todos})
     unfinished = client.post("/api/runs/run-1/finish", json={"summary": "Done"})
     assert unfinished.json()["detail"] == "The to-do list still has unfinished items"
@@ -312,3 +312,27 @@ def test_run_operations_are_published(client):
         "finish_run",
         "interrupt_run",
     } <= operations
+
+
+def test_todo_list_must_match_the_claims(client):
+    open_run(client, max_claims=2)
+    start(client, "CLM-1001")
+    decide(client, "CLM-1001")
+
+    def write(claim_id, status):
+        item = {"claim_id": claim_id, "content": f"Work {claim_id}", "status": status}
+        return client.put("/api/runs/run-1/todos", json={"todos": [item]})
+
+    assert write("CLM-1001", "completed").status_code == 200
+    for claim_id, status in [
+        ("CLM-1002", "completed"),
+        ("CLM-1001", "left_for_handler"),
+        ("CLM-1001", "pending"),
+        ("CLM-9999", "pending"),
+    ]:
+        rejected = write(claim_id, status)
+        assert rejected.status_code == 409
+        assert claim_id in rejected.json()["detail"]
+    assert run(client)["todos"][0]["status"] == "completed"
+    assert write("CLM-1002", "in_progress").status_code == 200
+    assert write("CLM-1002", "pending").status_code == 200

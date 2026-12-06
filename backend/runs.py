@@ -178,10 +178,36 @@ def current_run(store: Store) -> Run:
         return _run(connection, row["run_id"])
 
 
+TODO_RULES = {
+    "pending": ("waiting",),
+    "in_progress": ("waiting", "in_progress"),
+    "completed": ("waiting_for_sign_off", "decided"),
+    "left_for_handler": ("needs_handler",),
+}
+
+
+def _check_todos(connection: sqlite3.Connection, todos: list[Todo]) -> None:
+    problems = []
+    for todo in todos:
+        if todo.claim_id is None:
+            continue
+        row = connection.execute(
+            "SELECT status FROM claims WHERE claim_id = ?", (todo.claim_id,)
+        ).fetchone()
+        if row is None:
+            problems.append(f"{todo.claim_id} is not a claim")
+        elif row["status"] not in TODO_RULES[todo.status]:
+            status = row["status"].replace("_", " ")
+            problems.append(f"{todo.claim_id} can't be {todo.status}: it is {status}")
+    if problems:
+        raise WorkflowConflict("; ".join(problems))
+
+
 def write_todos(store: Store, run_id: str, todos: list[Todo]) -> Run:
-    """Replace a running run's to-do list."""
+    """Replace a running run's to-do list after checking it against the claims."""
     with store.connect(write=True) as connection:
         _require_running(_run_row(connection, run_id))
+        _check_todos(connection, todos)
         connection.execute("DELETE FROM run_todos WHERE run_id = ?", (run_id,))
         connection.executemany(
             "INSERT INTO run_todos VALUES (?, ?, ?, ?, ?)",

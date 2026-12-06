@@ -284,37 +284,37 @@ One run works the whole queue, or a capped part of it, on its own. It keeps its 
 
 Each criterion is a pytest on stub models, with a scripted queue model and a `claim_llm` factory:
 
-- [ ] **The to-do list is stored and kept true:**
+- [x] **The to-do list is stored and kept true:**
   - The run's lists are stored and shown by `GET /api/runs/current` as they tick off.
   - Marking a waiting claim `completed`, or a decided claim `left_for_handler`, returns an error and leaves the stored list unchanged.
-- [ ] **The agent chooses the order:** a queue model that works CLM-1010 before CLM-1002 has them decided in that order.
-- [ ] **Cap:**
+- [x] **The agent chooses the order:** a queue model that works CLM-1010 before CLM-1002 has them decided in that order.
+- [x] **Cap:**
   - `--max 2` with 25 waiting claims decides 2 and leaves 23 **Waiting**. The third `work_claim` returns a refusal line, and the run's claims number 2.
   - A cap of 1 works one claim. A cap of 30 works all 25 and finishes.
-- [ ] **Refusals:** `work_claim` on a decided claim, one waiting for sign-off, one left for a handler and an unknown ID each returns a refusal line. None changes `failed_attempts` or the run's claims.
-- [ ] **A failed claim does not stop the run, and is retried:**
+- [x] **Refusals:** `work_claim` on a decided claim, one waiting for sign-off, one left for a handler and an unknown ID each returns a refusal line. None changes `failed_attempts` or the run's claims.
+- [x] **A failed claim does not stop the run, and is retried:**
   - A claim whose model raises on its first attempt returns a failure line, and the next claim is still decided.
   - The failed claim is taken again in the same run without using a second slot, then decided and paid once.
-- [ ] **Two failures:** a claim that fails on both attempts ends `needs_handler`. Its item can be set to `left_for_handler`, and the run finishes with a count of 1 left for a handler.
-- [ ] **Finishing too early:**
+- [x] **Two failures:** a claim that fails on both attempts ends `needs_handler`. Its item can be set to `left_for_handler`, and the run finishes with a count of 1 left for a handler.
+- [x] **Finishing too early:**
   - `finish_run` called with claims missed is refused, with their IDs.
   - A model that stops without tools is sent back by `FinishCheck`.
   - In both cases the missed claim is then worked.
   - A model that keeps stopping ends at the call limit. The run ends `interrupted`, not `finished`. Its fallback summary names the reason and the missed claims, its counts match the backend, and no claim is **In progress**.
-- [ ] **Concurrent tool calls**, each a single model message with several calls:
+- [x] **Concurrent tool calls**, each a single model message with several calls:
   - Two `work_claim` calls with a cap of 1 work exactly one claim.
   - `work_claim` and `finish_run` together with a cap of 2 never finish with a claim missed or **In progress**.
   - `write_todos`, marking a claim `completed`, sent together with `work_claim` on that claim never stores `completed` for a claim without a decision.
   - Two `write_todos` calls leave exactly one of the two lists stored.
-- [ ] **Run budget:**
+- [x] **Run budget:**
   - With the clock past the deadline, `work_claim` refuses new claims and retries, and the run never goes past its model-call limit.
   - If claims are still missed, `finish_run` is never bypassed. The run ends `interrupted`, with a fallback summary naming "run budget spent" and the claims not reached, and its counts match the backend.
   - If nothing is missed, the run finishes normally.
-- [ ] **An interrupted run can't resume:**
+- [x] **An interrupted run can't resume:**
   - A `KeyboardInterrupt` raised during a claim leaves the run `interrupted` and the claim **Waiting** with `failed_attempts` unchanged.
   - A run recovered as stale whose process keeps going gets `409` on its next `start_claim`, `write_todos` and `finish_run`. Its claim agent's next read and decision also get `409`. `run_queue` stops and changes no claim.
-- [ ] **No double decision or payment:** across all these tests, every claim has at most one row in `decisions` and one in `payments`.
-- [ ] **CLI:**
+- [x] **No double decision or payment:** across all these tests, every claim has at most one row in `decisions` and one in `payments`.
+- [x] **CLI:**
   - `--max 0` gives an argparse error.
   - `uv run -m agent CLM-1001` works only that claim, retrying once after a first failure.
   - **One claim, refused:** `uv run -m agent CLM-9999` prints `not found` and exits `1`, with no run created. `uv run -m agent CLM-1001`, once that claim is decided, prints a refusal and exits `1`. In both cases, and when the named claim fails twice, every other claim's status, `run_id` and activity are unchanged.
