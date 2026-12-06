@@ -397,7 +397,7 @@ Prove that the harness works in the browser and on the real default model, say p
   - a run on all 25 claims
   - running on Windows, beyond the scripts being written to work there
 
-## Changes after approval (awaiting the student's approval)
+## Changes after approval (approved by the student on 2026-12-07)
 
 The code-quality remediation of 2026-12-07 changed these approved points. The text above is left as approved.
 
