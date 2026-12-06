@@ -21,6 +21,8 @@
   --approved-text: #387454;
   --declined-bg: #f5e7e9;
   --declined-text: #a05260;
+  --alert-bg: #fbe3e9;
+  --alert-text: #a3264a;
   --mono: "JetBrains Mono", ui-monospace, monospace;
 }
 
@@ -43,6 +45,8 @@
     --approved-text: #a9d8bc;
     --declined-bg: #492f39;
     --declined-text: #f2b9c3;
+    --alert-bg: #4f2232;
+    --alert-text: #f8b4c6;
   }
 }
 
@@ -156,7 +160,7 @@ nav a:hover {
 }
 .queue-counts {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 0.75rem;
   margin: 0 0 1.3rem;
 }
@@ -261,6 +265,37 @@ td.amount,
 .decline {
   --status-bg: var(--declined-bg);
   --status-text: var(--declined-text);
+}
+.needs_handler {
+  --status-bg: var(--alert-bg);
+  --status-text: var(--alert-text);
+}
+.run-panel {
+  margin-bottom: 1.3rem;
+}
+.run-heading {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+.run-heading h2 {
+  margin: 0;
+}
+.todo-list {
+  list-style: none;
+  margin: 0.8rem 0;
+  padding: 0;
+  display: grid;
+  gap: 0.45rem;
+}
+.todo-list li {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+.run-summary {
+  white-space: pre-wrap;
 }
 
 .back-link {

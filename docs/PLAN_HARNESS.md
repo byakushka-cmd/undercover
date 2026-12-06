@@ -349,7 +349,7 @@ Let the team watch the run's to-do list fill in and tick off, see its counts and
 
 ### Success criteria
 
-- [ ] `npm run check:ts` passes. Vitest covers:
+- [x] `npm run check:ts` passes. Vitest covers:
   - the run panel with no run
   - a running run with each to-do status
   - a finished run with its counts and summary
@@ -358,9 +358,9 @@ Let the team watch the run's to-do list fill in and tick off, see its counts and
   - the new status label
   - activity details
   - both instructions sections
-- [ ] **In the browser**, with the Playwright MCP server and a scripted run, the to-do items move from pending to in progress to completed without a reload. The counts and summary appear when the run finishes.
-- [ ] **A claim left for a handler** shows "Left for a handler" in the queue and on its page, with both failed events and their reasons.
-- [ ] **Instructions and accessibility:** `#/instructions` shows both sections with no edit control. The pilot's keyboard, focus, narrow-width and light and dark checks still pass.
+- [x] **In the browser**, with the Playwright MCP server and a scripted run, the to-do items move from pending to in progress to completed without a reload. The counts and summary appear when the run finishes.
+- [x] **A claim left for a handler** shows "Left for a handler" in the queue and on its page, with both failed events and their reasons.
+- [x] **Instructions and accessibility:** `#/instructions` shows both sections with no edit control. The pilot's keyboard, focus, narrow-width and light and dark checks still pass.
 
 ## Phase 6 — End to end, the live run and the docs
 

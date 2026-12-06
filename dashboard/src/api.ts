@@ -1,5 +1,9 @@
 export type Status =
-  "waiting" | "in_progress" | "waiting_for_sign_off" | "decided";
+  | "waiting"
+  | "in_progress"
+  | "waiting_for_sign_off"
+  | "decided"
+  | "needs_handler";
 export type Outcome = "approve" | "decline" | "refer";
 
 export interface ClaimSummary {
@@ -8,6 +12,41 @@ export interface ClaimSummary {
   amount_claimed_cents: number;
   status: Status;
   outcome: Outcome | null;
+  failed_attempts: number;
+  run_id: string | null;
+}
+
+export type TodoStatus =
+  "pending" | "in_progress" | "completed" | "left_for_handler";
+export type RunStatus = "running" | "finished" | "interrupted";
+
+export interface Todo {
+  claim_id: string | null;
+  content: string;
+  status: TodoStatus;
+}
+
+export interface RunCounts {
+  worked: number;
+  decided: number;
+  waiting_for_sign_off: number;
+  approved_unpaid: number;
+  left_for_handler: number;
+  not_reached: string[];
+}
+
+export interface Run {
+  run_id: string;
+  claim_id: string | null;
+  max_claims: number;
+  status: RunStatus;
+  summary: string | null;
+  counts: RunCounts | null;
+  started_at: string;
+  finished_at: string | null;
+  todos: Todo[];
+  claim_ids: string[];
+  missed: string[];
 }
 
 export interface Decision {
@@ -148,6 +187,14 @@ async function request<T>(path: string, options: RequestInit): Promise<T> {
 
 export function loadQueue(signal: AbortSignal): Promise<ClaimSummary[]> {
   return request("/api/claims", { signal });
+}
+
+export async function loadCurrentRun(signal: AbortSignal): Promise<Run | null> {
+  const response = await fetch("/api/runs/current", { signal });
+  if (response.status === 404) return null;
+  if (!response.ok)
+    throw new Error(`The backend returned ${String(response.status)}.`);
+  return (await response.json()) as Run;
 }
 
 export function loadClaim(

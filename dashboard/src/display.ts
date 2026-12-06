@@ -1,11 +1,45 @@
-import type { Activity, EventType, Outcome, Status } from "./api";
+import type {
+  Activity,
+  EventType,
+  Outcome,
+  RunStatus,
+  Status,
+  TodoStatus,
+} from "./api";
 
 export const statusLabels = {
   waiting: "Waiting",
   in_progress: "In progress",
   waiting_for_sign_off: "Waiting for sign-off",
   decided: "Decided",
+  needs_handler: "Left for a handler",
 } satisfies Record<Status, string>;
+
+export const todoLabels = {
+  pending: "To do",
+  in_progress: "In progress",
+  completed: "Done",
+  left_for_handler: "Left for a handler",
+} satisfies Record<TodoStatus, string>;
+
+export const todoClasses = {
+  pending: "waiting",
+  in_progress: "in_progress",
+  completed: "approve",
+  left_for_handler: "needs_handler",
+} satisfies Record<TodoStatus, string>;
+
+export const runLabels = {
+  running: "Running",
+  finished: "Finished",
+  interrupted: "Interrupted",
+} satisfies Record<RunStatus, string>;
+
+export const runClasses = {
+  running: "in_progress",
+  finished: "approve",
+  interrupted: "waiting_for_sign_off",
+} satisfies Record<RunStatus, string>;
 
 export const outcomeLabels = {
   approve: "Approved",

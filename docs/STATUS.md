@@ -22,6 +22,7 @@ The harness from `docs/PLAN_HARNESS.md` is being built on `chana_Blinder/day_5`.
 - Phase 2 is done: the policy wording and the claims manual are served by section (`GET /api/documents/{document}/sections`). The agent reads a claim, searches and reads sections only through recorded operations on the claim it holds, and a decision needs the claim and the cited wording section read by the same thread. The instructions page shows the instructions for running the queue and for working a claim.
 - Phase 3 is done: the claim agent `run(claim_id, thread_id, run_id)` starts from the claim ID alone and uses five tools: `get_claim`, `list_sections`, `search_documents`, `read_section` and `record_decision`. It runs on `deepseek/deepseek-v4.1-flash` with low reasoning effort by default, with a 90-second timeout, 2 retries, a 5-minute budget for each attempt and a limit of 20 model calls. A failed attempt releases the claim with its reason.
 - Phase 4 is done: `uv run -m agent` runs the queue agent, which plans a to-do list, hands each claim to a fresh claim agent, retries failures and finishes with a summary; `--max N` caps the run; `uv run -m agent CLM-1001` works only that claim, at most twice. Ctrl-C interrupts the run and returns its claim to the queue.
+- Phase 5 is done: the queue page shows the current run, its to-do list, its summary and its counts, updated each second. "Left for a handler" is a status in the queue. The claim page shows each read and failure with its detail.
 
 ## Run the UnderCover Agent
 

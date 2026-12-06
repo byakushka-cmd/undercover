@@ -1,6 +1,7 @@
 import { loadQueue } from "./api";
 import type { ClaimSummary, Status } from "./api";
 import { money, outcomeLabels, statusLabels } from "./display";
+import { RunPanel } from "./RunPanel";
 import { useResource } from "./useResource";
 
 const statuses = Object.keys(statusLabels) as Status[];
@@ -56,6 +57,7 @@ export function Queue() {
         <h1>Claims queue</h1>
         <p>Review claims and follow the UnderCover Agent’s progress.</p>
       </header>
+      <RunPanel />
       {error && (
         <p className="notice" role="alert">
           Could not load the queue. {error}
