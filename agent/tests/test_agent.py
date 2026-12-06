@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage, BaseMessage
 from pydantic import Field
 
 from agent import __main__ as cli
-from agent import main, queue
+from agent import api, main, queue
 from agent.tests import stubs
 from backend.main import app
 
@@ -95,7 +95,7 @@ def client(monkeypatch, tmp_path):
             return relay(client, request)
 
         monkeypatch.setattr(
-            main,
+            api,
             "backend",
             lambda: httpx.Client(
                 base_url="http://testserver", transport=httpx.MockTransport(transport)
@@ -191,7 +191,7 @@ def test_payment_failure_preserves_decision(client, monkeypatch, lost_response):
         return relay(client, request)
 
     monkeypatch.setattr(
-        main,
+        api,
         "backend",
         lambda: httpx.Client(
             base_url="http://testserver", transport=httpx.MockTransport(transport)
@@ -246,8 +246,8 @@ def test_cli_waiting_order_continues_and_reports_empty(client, monkeypatch, caps
     monkeypatch.setattr(
         cli,
         "run_queue",
-        lambda max_claims, run_id, say: queue.run_queue(
-            max_claims, run_id, models, say
+        lambda max_claims, run_id, report: queue.run_queue(
+            max_claims, run_id, models, report
         ),
     )
     assert cli.main([]) == 1
@@ -470,7 +470,7 @@ def test_failed_payment_keeps_the_decision_and_reports_it(client, monkeypatch):
         return relay(client, request)
 
     monkeypatch.setattr(
-        main,
+        api,
         "backend",
         lambda: httpx.Client(
             base_url="http://testserver", transport=httpx.MockTransport(transport)
@@ -482,3 +482,149 @@ def test_failed_payment_keeps_the_decision_and_reports_it(client, monkeypatch):
     assert saved["status"] == "decided"
     assert saved["failed_attempts"] == 0
     assert main.report(saved).endswith("(payment failed, decision kept)")
+
+
+def answer(monkeypatch, client, ending, respond):
+    """Route the agent's requests through the app, letting `respond` alter one path."""
+    seen = []
+
+    def transport(request):
+        if request.method == "POST" and request.url.path.endswith(ending):
+            seen.append(request.url.path)
+            return respond(request)
+        return relay(client, request)
+
+    monkeypatch.setattr(
+        api,
+        "backend",
+        lambda: httpx.Client(
+            base_url="http://testserver", transport=httpx.MockTransport(transport)
+        ),
+    )
+    return seen
+
+
+def lost(client):
+    def respond(request):
+        assert relay(client, request).is_success
+        raise httpx.ReadError("response lost", request=request)
+
+    return respond
+
+
+def events(client, claim_id="CLM-1001"):
+    activity = client.get(f"/api/claims/{claim_id}").json()["activity"]
+    return [event["event_type"] for event in activity]
+
+
+def test_a_lost_decision_response_keeps_one_decision_and_pays_it(client, monkeypatch):
+    seen = answer(monkeypatch, client, "/decision", lost(client))
+    result = main.run("CLM-1001", "t1", RUN, stub())
+    assert seen == ["/api/claims/CLM-1001/decision"]
+    assert result["status"] == "decided"
+    assert result["payment"]["amount_cents"] == 42000
+    assert events(client).count("decided") == 1
+    assert events(client).count("paid") == 1
+
+
+def test_a_lost_release_response_still_reports_the_failure(client, monkeypatch):
+    seen = answer(monkeypatch, client, "/release", lost(client))
+    llm = StubModel(messages=raises(RuntimeError("model unavailable")))
+    with pytest.raises(main.ClaimFailed) as failed:
+        main.run("CLM-1001", "t1", RUN, llm)
+    assert seen == ["/api/claims/CLM-1001/release"]
+    assert failed.value.reason == "model unavailable"
+    assert not failed.value.left_for_handler
+    saved = client.get("/api/claims/CLM-1001").json()
+    assert saved["status"] == "waiting"
+    assert saved["failed_attempts"] == 1
+
+
+def test_a_stale_worker_never_reports_or_pays_another_decision(client):
+    other = {"thread_id": "other"}
+    path = "/api/claims/CLM-1001"
+
+    def stale():
+        yield call("get_claim")
+        client.post(f"/api/runs/{RUN}/interrupt", json={"summary": "Recovered"})
+        client.post(
+            "/api/runs", json={"run_id": "run-2", "max_claims": 1, "claim_id": None}
+        )
+        client.post(f"{path}/start", json={**other, "run_id": "run-2"})
+        client.post(f"{path}/read", json=other)
+        section = {**other, "document": "policy_wording", "number": 3}
+        client.post(f"{path}/sections", json=section)
+        decision = {
+            **other,
+            "outcome": "approve",
+            "payout_cents": 42000,
+            "reason_sentences": ["Covered.", "Documented."],
+            "policy_section": 3,
+        }
+        assert client.post(f"{path}/decision", json=decision).is_success
+        raise RuntimeError("model unavailable")
+
+    with pytest.raises(main.RunInterrupted):
+        main.run("CLM-1001", "t1", RUN, StubModel(messages=stale()))
+    saved = client.get(path).json()
+    assert saved["payment"] is None
+    assert saved["failed_attempts"] == 0
+    assert [
+        event["thread_id"]
+        for event in saved["activity"]
+        if event["event_type"] == "decided"
+    ] == ["other"]
+
+
+def stop_fixture_run(client):
+    client.post(f"/api/runs/{RUN}/interrupt", json={"summary": "Test setup"})
+
+
+def test_cli_one_claim_with_no_key_leaves_the_claim_waiting(
+    client, monkeypatch, capsys
+):
+    stop_fixture_run(client)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    assert cli.main(["CLM-1001"]) == 1
+    assert "OPENROUTER_API_KEY" in capsys.readouterr().err
+    saved = client.get("/api/claims/CLM-1001").json()
+    assert saved["status"] == "waiting"
+    assert saved["failed_attempts"] == 0
+    assert client.get("/api/runs/current").json()["status"] == "interrupted"
+
+
+def test_cli_one_claim_reports_a_failed_payment(client, monkeypatch, capsys):
+    stop_fixture_run(client)
+    monkeypatch.setattr(main, "model", stub)
+    answer(monkeypatch, client, "/payment", lambda request: httpx.Response(503))
+    assert cli.main(["CLM-1001"]) == 1
+    captured = capsys.readouterr()
+    assert "CLM-1001: approve, $420.00 (payment failed, decision kept)" in captured.err
+    assert client.get("/api/runs/current").json()["status"] == "finished"
+    saved = client.get("/api/claims/CLM-1001").json()
+    assert saved["decision"]["payout_cents"] == 42000
+    assert saved["payment"] is None
+
+
+def test_cli_one_claim_stopped_by_its_run_ending(client, monkeypatch, capsys):
+    stop_fixture_run(client)
+
+    def interrupted():
+        yield call("get_claim")
+        current = client.get("/api/runs/current").json()["run_id"]
+        client.post(f"/api/runs/{current}/interrupt", json={"summary": "Stopped"})
+        yield AIMessage(content="Stopping.")
+
+    monkeypatch.setattr(main, "model", lambda: StubModel(messages=interrupted()))
+    assert cli.main(["CLM-1001"]) == 1
+    assert "CLM-1001: stopped, " in capsys.readouterr().err
+    saved = client.get("/api/claims/CLM-1001").json()
+    assert saved["status"] == "waiting"
+    assert saved["failed_attempts"] == 0
+
+
+def test_cli_refuses_a_cap_for_one_claim(client, capsys):
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["CLM-1001", "--max", "2"])
+    assert exited.value.code == 2
+    assert "--max" in capsys.readouterr().err

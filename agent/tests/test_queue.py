@@ -1,12 +1,14 @@
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import httpx2
+import openai
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 from agent import __main__ as cli
-from agent import main, queue
+from agent import api, main, queue
 from agent.tests.stubs import ask, call, decides, fails, queue_model
 from backend.main import app
 
@@ -28,7 +30,7 @@ def client(monkeypatch, tmp_path):
             return httpx.Response(response.status_code, content=response.content)
 
         monkeypatch.setattr(
-            main,
+            api,
             "backend",
             lambda: httpx.Client(
                 base_url="http://testserver", transport=httpx.MockTransport(transport)
@@ -74,10 +76,12 @@ def always_decides(claim_id, attempt):
 
 
 def run_queue(client, max_claims, messages, claims=always_decides, lines=None):
-    open_run(client, max_claims)
+    if client.get("/api/runs/current").status_code == 404:
+        open_run(client, max_claims)
     models = queue.Models(queue_model(messages), claims)
-    say = lines.append if lines is not None else print
-    return queue.run_queue(max_claims, RUN, models, say)
+    if lines is None:
+        return queue.run_queue(max_claims, RUN, models)
+    return queue.run_queue(max_claims, RUN, models, lambda o: lines.append(o.line))
 
 
 def statuses(client):
@@ -87,12 +91,14 @@ def statuses(client):
 
 
 def assert_one_decision_and_payment(client):
-    with client.app.state.store.connect() as connection:
-        for table in ("decisions", "payments"):
-            rows = connection.execute(
-                f"SELECT claim_id, COUNT(*) FROM {table} GROUP BY claim_id"  # noqa: S608
-            ).fetchall()
-            assert all(row[1] == 1 for row in rows)
+    for summary in client.get("/api/claims").json():
+        claim = client.get(f"/api/claims/{summary['claim_id']}").json()
+        events = [event["event_type"] for event in claim["activity"]]
+        assert events.count("decided") <= 1
+        assert events.count("paid") <= 1
+        if "paid" in events:
+            assert events.index("decided") < events.index("paid")
+            assert claim["payment"]["amount_cents"] == claim["decision"]["payout_cents"]
 
 
 def test_todo_list_is_stored_and_the_agent_chooses_the_order(client):
@@ -142,7 +148,7 @@ def test_false_todo_items_are_refused(client):
         ]
     )
     open_run(client, 1)
-    run = queue.run_queue(1, RUN, queue.Models(model, always_decides), print)
+    run = queue.run_queue(1, RUN, queue.Models(model, always_decides))
     assert "CLM-1001 can't be completed: it is waiting" in model.observed[1][-1].text
     assert "can't be left_for_handler" in model.observed[3][-1].text
     assert run["status"] == "finished"
@@ -270,7 +276,7 @@ def test_finishing_early_is_refused_and_stopping_is_sent_back(client):
         ]
     )
     open_run(client, 2)
-    run = queue.run_queue(2, RUN, queue.Models(model, always_decides), print)
+    run = queue.run_queue(2, RUN, queue.Models(model, always_decides))
     refused = model.observed[2][-1].text
     assert refused.startswith("Not finished: Claims still to work: CLM-1002")
     assert "The run is not finished" in model.observed[3][-1].text
@@ -285,13 +291,13 @@ def test_a_model_that_keeps_stopping_is_interrupted_with_a_true_summary(client):
 
     model = queue_model(stopping())
     open_run(client, 1)
-    run = queue.run_queue(1, RUN, queue.Models(model, always_decides), print)
+    run = queue.run_queue(1, RUN, queue.Models(model, always_decides))
     assert len(model.observed) == queue.queue_call_limit(1)
     assert run["status"] == "interrupted"
-    assert run["summary"].startswith(
+    assert run["summary"] == (
         "The agent stopped before finishing the run: model call limit reached."
+        " Claims not reached: none; slots unused: 1."
     )
-    assert "CLM-1001" in run["summary"]
     assert run["counts"]["worked"] == 0
     assert run["counts"]["not_reached"] == []
     assert run["counts"]["unused_slots"] == 1
@@ -462,8 +468,8 @@ def patch_queue(monkeypatch, messages, claims=always_decides):
     monkeypatch.setattr(
         cli,
         "run_queue",
-        lambda max_claims, run_id, say: queue.run_queue(
-            max_claims, run_id, models, say
+        lambda max_claims, run_id, report: queue.run_queue(
+            max_claims, run_id, models, report
         ),
     )
 
@@ -558,3 +564,84 @@ def test_cli_empty_queue_and_second_run(client, capsys):
         connection.execute("UPDATE claims SET status = 'decided'")
     assert cli.main([]) == 0
     assert capsys.readouterr().out == "No waiting claims.\n"
+
+
+def test_a_provider_rejection_ends_the_run_without_counting_a_failure(client):
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    rejection = openai.AuthenticationError(
+        "Invalid API key", response=httpx2.Response(401, request=request), body=None
+    )
+    seen = []
+
+    def rejected(claim_id, attempt):
+        seen.append(claim_id)
+
+        def messages():
+            raise rejection
+            yield
+
+        model = decides()
+        model.messages = messages()
+        return model
+
+    open_run(client, 2)
+    run = run_queue(client, 2, [work("CLM-1001"), work("CLM-1002"), DONE], rejected)
+    assert seen == ["CLM-1001"]
+    assert run["status"] == "interrupted"
+    assert "invalid api key" in run["summary"].lower()
+    saved = client.get("/api/claims/CLM-1001").json()
+    assert saved["status"] == "waiting"
+    assert saved["failed_attempts"] == 0
+
+
+def test_a_spent_budget_stops_the_queue_agent_at_its_next_call(client):
+    def messages():
+        yield work("CLM-1001")
+        advance(client, 60)
+        while True:
+            yield todos(("CLM-1001", "completed"))
+
+    model = queue_model(messages())
+    open_run(client, 2)
+    run = queue.run_queue(2, RUN, queue.Models(model, always_decides))
+    assert len(model.observed) == 2
+    assert run["status"] == "interrupted"
+    assert "run budget spent" in run["summary"]
+
+
+def plan_states(claims, done, current=None):
+    return todos(
+        *[
+            (claim_id, "completed" if claim_id in done else "in_progress")
+            if claim_id in done or claim_id == current
+            else (claim_id, "pending")
+            for claim_id in claims
+        ]
+    )
+
+
+def test_every_claim_can_fail_once_and_be_retried_within_the_call_limit(client):
+    claims = [f"CLM-{number}" for number in range(1001, 1006)]
+
+    def messages():
+        yield ask(call("list_waiting_claims"))
+        yield plan_states(claims, [])
+        done = []
+        for claim_id in claims:
+            for _ in ("first", "retry"):
+                yield plan_states(claims, done, claim_id)
+                yield work(claim_id)
+                if _ == "first":
+                    yield plan_states(claims, done, claim_id)
+            done.append(claim_id)
+            yield plan_states(claims, done)
+        yield ask(call("list_waiting_claims"))
+        yield finish("Five decided after one retry each.")
+        yield DONE
+
+    def fails_first(claim_id, attempt):
+        return fails() if attempt == 1 else decides()
+
+    run = run_queue(client, 5, messages(), fails_first)
+    assert run["status"] == "finished"
+    assert run["counts"]["decided"] == 5

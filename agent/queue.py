@@ -5,7 +5,6 @@ from collections.abc import Callable
 from threading import Lock
 from time import monotonic
 from typing import Any, Literal, NamedTuple
-from uuid import uuid4
 
 import httpx
 from langchain.agents import create_agent
@@ -19,22 +18,21 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from pydantic import BaseModel
 
-from agent import main
+from agent import api, main
 from agent.main import (
     STEPS_PER_MODEL_CALL,
-    ClaimFailed,
-    ClaimRefused,
     Clock,
-    RunInterrupted,
+    Outcome,
+    RunEnded,
+    SetupError,
     failure_reason,
-    report,
 )
 
-QUEUE_CALLS_PER_CLAIM = 4
+ATTEMPTS_PER_CLAIM = 2
+CALLS_PER_ATTEMPT = 3
 QUEUE_BASE_CALLS = 10
-RUN_ENDING_REFUSALS = ("This run is not running", "Run budget spent")
 ClaimModels = Callable[[str, int], BaseChatModel]
-Print = Callable[[str], None]
+Report = Callable[[Outcome], None]
 
 
 class Models(NamedTuple):
@@ -48,14 +46,27 @@ class Models(NamedTuple):
 REAL_MODELS = Models()
 
 
-class RunEnded(Exception):
-    """Report that the run can't go on: interrupted, out of budget or unreachable."""
-
-
 class TodoItem(BaseModel):
     claim_id: str | None
     content: str
     status: Literal["pending", "in_progress", "completed", "left_for_handler"]
+
+
+class RunCheck(AgentMiddleware):
+    """Stop the queue agent once its run has ended or its budget is spent."""
+
+    def __init__(self, client: httpx.Client, run_id: str) -> None:
+        super().__init__()
+        self.client = client
+        self.run_id = run_id
+
+    def before_model(self, state, runtime) -> None:
+        """Check the run before every model call."""
+        run = api.get(self.client, f"/api/runs/{self.run_id}")
+        if run["status"] != "running":
+            raise RunEnded(f"the run is {run['status']}")
+        if run["budget_spent"]:
+            raise RunEnded("run budget spent")
 
 
 class FinishCheck(AgentMiddleware):
@@ -72,7 +83,7 @@ class FinishCheck(AgentMiddleware):
         last = state["messages"][-1]
         if isinstance(last, AIMessage) and last.tool_calls:
             return None
-        run = self.client.get(f"/api/runs/{self.run_id}").raise_for_status().json()
+        run = api.get(self.client, f"/api/runs/{self.run_id}")
         if run["status"] != "running":
             return None
         unfinished = [
@@ -90,11 +101,17 @@ class FinishCheck(AgentMiddleware):
 
 
 def queue_call_limit(max_claims: int) -> int:
-    """Bound the queue agent's model calls by the size of the run."""
-    return QUEUE_CALLS_PER_CLAIM * max_claims + QUEUE_BASE_CALLS
+    """Allow two attempts per claim, each marked, worked and reported, plus a base."""
+    return ATTEMPTS_PER_CLAIM * CALLS_PER_ATTEMPT * max_claims + QUEUE_BASE_CALLS
 
 
-def _tools(client: httpx.Client, run_id: str, models: Models, say: Print) -> list:
+def _refusal(refused: api.Refused, accepted: str, prefix: str) -> str:
+    if refused.code != accepted:
+        raise RunEnded(refused.detail.lower()) from refused
+    return f"{prefix}: {refused.detail}"
+
+
+def _tools(client: httpx.Client, run_id: str, models: Models, report: Report) -> list:
     lock = Lock()
     attempts: dict[str, int] = {}
 
@@ -102,8 +119,8 @@ def _tools(client: httpx.Client, run_id: str, models: Models, say: Print) -> lis
     def list_waiting_claims() -> str:
         """List the waiting claims and how many claims this run may still take."""
         with lock:
-            run = client.get(f"/api/runs/{run_id}").raise_for_status().json()
-            claims = client.get("/api/claims").raise_for_status().json()
+            run = api.get(client, f"/api/runs/{run_id}")
+            claims = api.get(client, "/api/claims")
             waiting = [
                 {key: claim[key] for key in ("claim_id", "summary", "failed_attempts")}
                 for claim in claims
@@ -120,14 +137,12 @@ def _tools(client: httpx.Client, run_id: str, models: Models, say: Print) -> lis
     @tool
     def write_todos(todos: list[TodoItem]) -> str:
         """Replace the run's to-do list. Give each claim's item its claim_id."""
+        body = {"todos": [todo.model_dump() for todo in todos]}
         with lock:
-            response = client.put(
-                f"/api/runs/{run_id}/todos",
-                json={"todos": [todo.model_dump() for todo in todos]},
-            )
-            if response.is_client_error:
-                return f"To-do list not saved: {response.json()['detail']}"
-            response.raise_for_status()
+            try:
+                api.put(client, f"/api/runs/{run_id}/todos", body)
+            except api.Refused as refused:
+                return _refusal(refused, "todo_invalid", "To-do list not saved")
             return "To-do list saved."
 
     @tool
@@ -137,94 +152,54 @@ def _tools(client: httpx.Client, run_id: str, models: Models, say: Print) -> lis
             attempts[claim_id] = attempts.get(claim_id, 0) + 1
             claims = models.claims
             llm = claims(claim_id, attempts[claim_id]) if claims else None
-            line = _work(client, claim_id, run_id, llm, models.clock)
-            say(line)
-            return line
+            outcome = main.work(claim_id, run_id, llm, models.clock)
+            report(outcome)
+            return outcome.line
 
     @tool
     def finish_run(summary: str) -> str:
         """Finish the run with a short summary for the handlers."""
         with lock:
-            response = client.post(
-                f"/api/runs/{run_id}/finish", json={"summary": summary}
-            )
-            if response.status_code == httpx.codes.CONFLICT:
-                return f"Not finished: {response.json()['detail']}"
-            response.raise_for_status()
+            try:
+                api.post(client, f"/api/runs/{run_id}/finish", {"summary": summary})
+            except api.Refused as refused:
+                return _refusal(refused, "run_unfinished", "Not finished")
             return "Run finished."
 
     return [list_waiting_claims, write_todos, work_claim, finish_run]
 
 
-def _work(
-    client: httpx.Client,
-    claim_id: str,
-    run_id: str,
-    llm: BaseChatModel | None,
-    clock: Clock,
-) -> str:
-    try:
-        return report(main.run(claim_id, str(uuid4()), run_id, llm, clock))
-    except ClaimRefused as refused:
-        if str(refused) in RUN_ENDING_REFUSALS:
-            raise RunEnded(str(refused)) from refused
-        return f"{claim_id}: not started, {str(refused).lower()}"
-    except ClaimFailed as failed:
-        where = "left for a handler" if failed.left_for_handler else "back in the queue"
-        return f"{claim_id}: failed ({failed.reason}), {where}"
-    except RunInterrupted as interrupted:
-        raise RunEnded(str(interrupted)) from interrupted
-    except httpx.HTTPError as error:
-        claim = client.get(f"/api/claims/{claim_id}").raise_for_status().json()
-        if claim["decision"] is None:
-            raise RunEnded(f"backend error: {error}") from error
-        return report(claim)
-
-
-def close_run(client: httpx.Client, run_id: str, reason: str) -> dict:
-    """End a run the agent left open, without bypassing the finish checks."""
-    run = client.get(f"/api/runs/{run_id}").raise_for_status().json()
-    if run["status"] != "running":
-        return run
-    missed = ", ".join(run["missed"]) or "none"
-    summary = (
-        f"The agent stopped before finishing the run: {reason}. "
-        f"Claims not reached: {missed}."
-    )
-    response = client.post(f"/api/runs/{run_id}/finish", json={"summary": summary})
-    if response.status_code == httpx.codes.CONFLICT:
-        response = client.post(
-            f"/api/runs/{run_id}/interrupt", json={"summary": summary}
-        )
-    return response.raise_for_status().json()
-
-
 def run_queue(
-    max_claims: int, run_id: str, models: Models = REAL_MODELS, say: Print = print
+    max_claims: int,
+    run_id: str,
+    models: Models = REAL_MODELS,
+    report: Report = lambda outcome: print(outcome.line),
 ) -> dict:
     """Work the waiting claims of an open run and return the run as it ended."""
-    with main.backend() as client:
-        instructions = client.get("/api/agent-instructions").raise_for_status()
+    with api.backend() as client:
+        instructions = api.get(client, "/api/agent-instructions")["queue"]
         limit = queue_call_limit(max_claims)
         middleware: list[AgentMiddleware[Any, Any]] = [
+            RunCheck(client, run_id),
             FinishCheck(client, run_id),
             ModelCallLimitMiddleware(run_limit=limit, exit_behavior="error"),
         ]
-        agent = create_agent(
-            models.queue or main.model(),
-            tools=_tools(client, run_id, models, say),
-            system_prompt=instructions.json()["queue"],
-            middleware=middleware,
-        )
         request = f"Run {run_id}: work the waiting claims, at most {max_claims}."
         reason = "it stopped without finishing"
         try:
+            agent = create_agent(
+                models.queue or main.model(),
+                tools=_tools(client, run_id, models, report),
+                system_prompt=instructions,
+                middleware=middleware,
+            )
             agent.invoke(
                 {"messages": [{"role": "user", "content": request}]},
                 config={"recursion_limit": STEPS_PER_MODEL_CALL * (limit + 1)},
             )
-        except RunEnded as ended:
-            reason = str(ended).lower()
+        except (RunEnded, SetupError) as ended:
+            reason = str(ended)
         except Exception as error:
             reason = failure_reason(error)
-        return close_run(client, run_id, reason)
+        summary = f"The agent stopped before finishing the run: {reason}."
+        return api.close_run(client, run_id, summary)

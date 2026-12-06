@@ -9,8 +9,8 @@ from uuid import uuid4
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
-from agent import queue
-from agent.main import close_run, open_run, run
+from agent import api, queue
+from agent.main import run
 
 QUEUE_ORDER = ["CLM-1001", "CLM-1013", "CLM-1015", "CLM-1002"]
 
@@ -159,7 +159,8 @@ def run_scripted_queue(max_claims: int, gate: Path | None, delay: float) -> None
     """Run the queue agent over the first claims of the scripted order."""
     claims = QUEUE_ORDER[:max_claims]
     run_id = str(uuid4())
-    open_run(run_id, max_claims, None)
+    with api.backend() as client:
+        api.open_run(client, run_id, max_claims, None)
     models = queue.Models(
         BrowserModel(messages=queue_replies(claims, gate, delay)),
         lambda claim_id, attempt: BrowserModel(messages=replies(claim_id, None)),
@@ -181,9 +182,10 @@ def main() -> None:
         return
     model = BrowserModel(messages=replies(args.claim_id, args.gate))
     run_id = str(uuid4())
-    open_run(run_id, 1, args.claim_id)
-    run(args.claim_id, str(uuid4()), run_id, model)
-    close_run(run_id, "Worked one claim.")
+    with api.backend() as client:
+        api.open_run(client, run_id, 1, args.claim_id)
+        run(args.claim_id, str(uuid4()), run_id, model)
+        api.close_run(client, run_id, "Worked one claim.")
 
 
 if __name__ == "__main__":
